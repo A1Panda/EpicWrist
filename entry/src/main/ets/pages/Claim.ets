@@ -376,6 +376,14 @@ struct Claim {
     this.failTitles = arr;
   }
 
+  // 生成“强制重新请求”的地址：给当前 URL 附加一次性时间戳参数。
+  // 领完后主页面仍是同一个领取页地址，直接 loadUrl 同 URL 时部分 Web 内核会当作无操作而不刷新，
+  // 导致复核读到的还是旧的"获取"态、把已入库误判为失败（首页据此一直显示"自动领取"）。
+  private freshUrl(url: string): string {
+    const sep: string = url.indexOf('?') >= 0 ? '&' : '?';
+    return url + sep + '_r=' + Date.now();
+  }
+
   // 重载产品页后多轮复核：
   //  - 页面是 React 水合，加载完成后再轮询几次，容忍渲染慢；
   //  - 已显示“在库中/成功入库” → OWNED；
@@ -390,7 +398,8 @@ struct Claim {
     const navWait: Promise<void> = this.waitNav(20000);
     this.lastUrl = task.url;
     try {
-      this.controller.loadUrl(task.url);
+      // 用带时间戳的地址强制真实重载，确保能拿到入库后的页面（CTA 变为 In Library）
+      this.controller.loadUrl(this.freshUrl(task.url));
     } catch (e) {
       return 'NONE';
     }
@@ -514,19 +523,40 @@ struct Claim {
       `(function(){
   try{
     function norm(x){ return (x==null?'':String(x)).replace(/[\\n\\r\\t\\u00a0\\u200b\\u2060]+/g,' ').replace(/ +/g,' ').trim().toLowerCase(); }
+    // 收集主文档 + 所有同源 iframe 文档：EPIC 把“获取→下单”弹层放在同源 /purchase 的 iframe
+    // （#webPurchaseContainer）里，主文档脚本够不到，必须遍历 contentDocument 才能操作到确认按钮。
+    function allDocs(){
+      var out=[];
+      function walk(d,depth){
+        if(!d||depth>4){ return; }
+        out.push(d);
+        var fr;
+        try{ fr=d.querySelectorAll('iframe'); }catch(e){ fr=[]; }
+        for(var i=0;i<fr.length;i++){
+          var cd=null;
+          try{ cd=fr[i].contentDocument; }catch(e2){ cd=null; }
+          if(cd){ walk(cd,depth+1); }
+        }
+      }
+      walk(document,0);
+      return out;
+    }
+    var DOCS=allDocs();
     var TITLE=${tt};
     var SLUG=${ss};
-    // 已在库中判定：遍历可见小元素（含非按钮的 span/div），命中入库文案即认为已拥有。
+    // 已在库中判定：跨文档遍历可见小元素（含非按钮的 span/div），命中入库文案即认为已拥有。
     // 限制文本长度以避免把整页大段文字误判；带英文空格做单词边界，减少误伤。
     function ownedHit(){
       var OWNED=[' in library ',' in your library ',' already own ',' you own ',' owned ','已拥有','已添加至库','在库中','已入库','已在库中','已成功添加至库','购买成功','下单成功','已成功购买','已添加到您的库中','已添加到你的库中','added to your library','successfully claimed','thank you for your purchase','thank you for purchasing','thanks for your purchase','purchase complete','order complete'];
-      var ns=document.querySelectorAll('body *');
-      for(var i=0;i<ns.length;i++){
-        var e=ns[i];
-        if(e.offsetParent===null){ continue; }
-        var j=' '+norm(e.textContent)+' '+norm(e.getAttribute&&e.getAttribute('aria-label'));
-        if(j.length>92){ continue; }
-        for(var w=0;w<OWNED.length;w++){ if(j.indexOf(OWNED[w])>=0){ return true; } }
+      for(var d0=0;d0<DOCS.length;d0++){
+        var ns=DOCS[d0].querySelectorAll('body *');
+        for(var i=0;i<ns.length;i++){
+          var e=ns[i];
+          if(e.offsetParent===null){ continue; }
+          var j=' '+norm(e.textContent)+' '+norm(e.getAttribute&&e.getAttribute('aria-label'));
+          if(j.length>92){ continue; }
+          for(var w=0;w<OWNED.length;w++){ if(j.indexOf(OWNED[w])>=0){ return true; } }
+        }
       }
       return false;
     }
@@ -536,8 +566,11 @@ struct Claim {
     // 优先用官方 CTA（data-testid=purchase-cta-button）精确定位领取按钮：
     // 避免 'get' 之类子串把 “No, get launcher” 等无关链接误当领取入口（误点，或把已拥有误判成可领取）。
     var cta=null;
-    var ctas=document.querySelectorAll('[data-testid="purchase-cta-button"]');
-    for(var c=0;c<ctas.length;c++){ if(ctas[c].offsetParent!==null){ cta=ctas[c]; break; } }
+    for(var d1=0;d1<DOCS.length;d1++){
+      var ctas=DOCS[d1].querySelectorAll('[data-testid="purchase-cta-button"]');
+      for(var c=0;c<ctas.length;c++){ if(ctas[c].offsetParent!==null){ cta=ctas[c]; break; } }
+      if(cta){ break; }
+    }
     if(cta){
       var ctaTxt=norm(cta.textContent);
       var OWNED_CTA=['已在库中','在库中','已拥有','已入库','已添加','in library','already own','owned'];
@@ -546,33 +579,36 @@ struct Claim {
       for(var gc=0;gc<CLAIM_CTA.length;gc++){ if(ctaTxt.indexOf(CLAIM_CTA[gc])>=0){ cta.click(); return 'CLICKED'; } }
       // CTA 文案既非“已拥有”也非“可领取”（如“即将推出/预购”）：不点击，交由下方兜底扫描判断
     }
-    // 兜底：页面没有官方 CTA 时，仍按可见文字扫描“获取/get/领取”等
+    // 兜底：页面没有官方 CTA 时，仍按可见文字扫描“获取/get/领取”等（跨文档）
     // （部分语言/卡片按钮没有 data-testid，纯靠可见文字）
     var GET=['get','获取','领取','claim','免费'];
-    var nodes=document.querySelectorAll('button,a,[role="button"]');
     var items=[];
-    for(var i=0;i<nodes.length;i++){
-      var e=nodes[i];
-      if(e.offsetParent===null){ continue; }
-      var testid=norm(e.getAttribute&&e.getAttribute('data-testid'));
-      var txt=norm(e.textContent);
-      var aria=norm(e.getAttribute&&e.getAttribute('aria-label'));
-      var lower=testid+' '+txt+' '+aria;
-      if(lower.length<2||lower.length>120){ continue; }
-      for(var w=0;w<GET.length;w++){ if(lower.indexOf(GET[w])>=0){ items.push(e); break; } }
+    for(var d2=0;d2<DOCS.length;d2++){
+      var nodes=DOCS[d2].querySelectorAll('button,a,[role="button"]');
+      for(var i2=0;i2<nodes.length;i2++){
+        var e2=nodes[i2];
+        if(e2.offsetParent===null){ continue; }
+        var testid=norm(e2.getAttribute&&e2.getAttribute('data-testid'));
+        var txt=norm(e2.textContent);
+        var aria=norm(e2.getAttribute&&e2.getAttribute('aria-label'));
+        var lower=testid+' '+txt+' '+aria;
+        if(lower.length<2||lower.length>120){ continue; }
+        for(var w2=0;w2<GET.length;w2++){ if(lower.indexOf(GET[w2])>=0){ items.push(e2); break; } }
+      }
     }
     // 没有“获取”类按钮时才判“已在库”，避免页面上其他游戏卡片带 owned 字样导致误跳过
     if(items.length===0){ if(ownedHit()){ return 'OWNED'; } return 'NONE'; }
     function inSlug(e){
+      var body=(e.ownerDocument||document).body;
       var n=e;
-      while(n&&n!==document.body){
+      while(n&&n!==body){
         if(n.tagName==='A'&&SLUG){ var h=norm(n.getAttribute('href')); if(h.indexOf(SLUG)>=0){ return true; } }
         n=n.parentNode;
       }
       return false;
     }
     var pick=null;
-    for(var i=0;i<items.length;i++){ if(inSlug(items[i])){ pick=items[i]; break; } }
+    for(var i3=0;i3<items.length;i3++){ if(inSlug(items[i3])){ pick=items[i3]; break; } }
     if(!pick){ pick=items[0]; }
     pick.click();
     return 'CLICKED';
@@ -581,26 +617,50 @@ struct Claim {
     return js;
   }
 
-  // 确认下单：勾选可见条款框，再点“下单/确认”类按钮
+  // 确认下单：勾选可见条款框，再点“下单/确认”类按钮。
+  // EPIC 免费领取的确认按钮文案是“Add to library”，且位于同源 /purchase iframe 内，
+  // 因此这里跨「主文档 + 同源 iframe」查找并点击，否则永远点不到、导致“已点获取但没入库”。
   private jsConfirm(): string {
     const js: string =
       `(function(){
   try{
     function norm(x){ return (x==null?'':String(x)).replace(/[\\n\\r\\t\\u00a0\\u200b\\u2060]+/g,' ').replace(/ +/g,' ').trim().toLowerCase(); }
-    var boxes=document.querySelectorAll('input[type=checkbox]');
-    for(var i=0;i<boxes.length;i++){
-      var b=boxes[i];
-      if(b.offsetParent===null){ continue; }
-      try{ if(!b.checked){ b.click(); } }catch(e){}
+    function allDocs(){
+      var out=[];
+      function walk(d,depth){
+        if(!d||depth>4){ return; }
+        out.push(d);
+        var fr;
+        try{ fr=d.querySelectorAll('iframe'); }catch(e){ fr=[]; }
+        for(var i=0;i<fr.length;i++){
+          var cd=null;
+          try{ cd=fr[i].contentDocument; }catch(e2){ cd=null; }
+          if(cd){ walk(cd,depth+1); }
+        }
+      }
+      walk(document,0);
+      return out;
     }
-    var words=['place order','下单','order now','立即购买','确认订单','提交订单','完成购买','购买','确认'];
-    var nodes=document.querySelectorAll('button,a,[role="button"]');
+    var DOCS=allDocs();
+    for(var d0=0;d0<DOCS.length;d0++){
+      var boxes=DOCS[d0].querySelectorAll('input[type=checkbox]');
+      for(var b=0;b<boxes.length;b++){
+        var c=boxes[b];
+        if(c.offsetParent===null){ continue; }
+        try{ if(!c.checked){ c.click(); } }catch(e){}
+      }
+    }
+    var words=['add to library','add to your library','add it to your library','place order','下单','order now','立即购买','确认订单','提交订单','完成购买','购买','确认'];
     var best=null;
-    for(var i=0;i<nodes.length;i++){
-      var e=nodes[i];
-      if(e.offsetParent===null){ continue; }
-      var t=norm(e.textContent)+' '+norm(e.getAttribute&&e.getAttribute('aria-label'));
-      for(var w=0;w<words.length;w++){ if(t.indexOf(words[w])>=0){ best=e; break; } }
+    for(var d1=0;d1<DOCS.length;d1++){
+      var nodes=DOCS[d1].querySelectorAll('button,a,[role="button"]');
+      for(var n=0;n<nodes.length;n++){
+        var e=nodes[n];
+        if(e.offsetParent===null){ continue; }
+        var t=norm(e.textContent)+' '+norm(e.getAttribute&&e.getAttribute('aria-label'));
+        for(var w=0;w<words.length;w++){ if(t.indexOf(words[w])>=0){ best=e; break; } }
+        if(best){ break; }
+      }
       if(best){ break; }
     }
     if(best){ best.click(); return 'CONFIRMED'; }
@@ -618,16 +678,37 @@ struct Claim {
       `(function(){
   try{
     function norm(x){ return (x==null?'':String(x)).replace(/[\\n\\r\\t\\u00a0\\u200b\\u2060]+/g,' ').replace(/ +/g,' ').trim().toLowerCase(); }
+    // 同 jsProbe：入库文案可能出现在主文档（页头 CTA 变 In Library）或同源 /purchase iframe（回执）里，
+    // 因此跨「主文档 + 同源 iframe」扫描。
+    function allDocs(){
+      var out=[];
+      function walk(d,depth){
+        if(!d||depth>4){ return; }
+        out.push(d);
+        var fr;
+        try{ fr=d.querySelectorAll('iframe'); }catch(e){ fr=[]; }
+        for(var i=0;i<fr.length;i++){
+          var cd=null;
+          try{ cd=fr[i].contentDocument; }catch(e2){ cd=null; }
+          if(cd){ walk(cd,depth+1); }
+        }
+      }
+      walk(document,0);
+      return out;
+    }
+    var DOCS=allDocs();
     // 登录页判定与 jsProbe 保持一致：兼容 EPIC 新登录页 www.epicgames.com/id/login
     if(location.hostname.indexOf('accounts.')>=0 || location.pathname.indexOf('/id/login')>=0){ return 'LOGIN'; }
     var OWNED=[' in library ',' in your library ',' already own ',' you own ',' owned ','已拥有','已添加至库','在库中','已入库','已在库中','已成功添加至库','购买成功','下单成功','已成功购买','已添加到您的库中','已添加到你的库中','added to your library','successfully claimed','thank you for your purchase','thank you for purchasing','thanks for your purchase','purchase complete','order complete'];
-    var nodes=document.querySelectorAll('body *');
-    for(var i=0;i<nodes.length;i++){
-      var e=nodes[i];
-      if(e.offsetParent===null){ continue; }
-      var j=' '+norm(e.textContent)+' '+norm(e.getAttribute&&e.getAttribute('aria-label'));
-      if(j.length>92){ continue; }
-      for(var w=0;w<OWNED.length;w++){ if(j.indexOf(OWNED[w])>=0){ return 'OWNED'; } }
+    for(var d0=0;d0<DOCS.length;d0++){
+      var nodes=DOCS[d0].querySelectorAll('body *');
+      for(var i=0;i<nodes.length;i++){
+        var e=nodes[i];
+        if(e.offsetParent===null){ continue; }
+        var j=' '+norm(e.textContent)+' '+norm(e.getAttribute&&e.getAttribute('aria-label'));
+        if(j.length>92){ continue; }
+        for(var w=0;w<OWNED.length;w++){ if(j.indexOf(OWNED[w])>=0){ return 'OWNED'; } }
+      }
     }
     return 'NONE';
   }catch(err){ return 'ERR'; }
@@ -643,25 +724,45 @@ struct Claim {
       `(function(){
   try{
     function norm(x){ return (x==null?'':String(x)).replace(/[\\n\\r\\t\\u00a0\\u200b\\u2060]+/g,' ').replace(/ +/g,' ').trim().toLowerCase(); }
+    function allDocs(){
+      var out=[];
+      function walk(d,depth){
+        if(!d||depth>4){ return; }
+        out.push(d);
+        var fr;
+        try{ fr=d.querySelectorAll('iframe'); }catch(e){ fr=[]; }
+        for(var i=0;i<fr.length;i++){
+          var cd=null;
+          try{ cd=fr[i].contentDocument; }catch(e2){ cd=null; }
+          if(cd){ walk(cd,depth+1); }
+        }
+      }
+      walk(document,0);
+      return out;
+    }
+    var DOCS=allDocs();
     var out=[];
-    var whole=' '+norm(document.body.innerText)+' ';
-    var keys=['获取','在库中','已拥有','已添加到','领取','免费游戏','立即购买','加入购物车','登录','sign in','in library','get it','add to cart','place order','下单','购买','not found','404','页面未找到','请稍候','安全检查','验证','不可用','unavailable','已过期','expired'];
+    var whole=' ';
+    for(var d0=0;d0<DOCS.length;d0++){ whole=whole+norm(DOCS[d0].body&&DOCS[d0].body.innerText)+' '; }
+    var keys=['获取','在库中','已拥有','已添加到','领取','免费游戏','立即购买','加入购物车','登录','sign in','in library','get it','add to cart','add to library','place order','下单','购买','not found','404','页面未找到','请稍候','安全检查','验证','不可用','unavailable','已过期','expired'];
     for(var k=0;k<keys.length;k++){ if(whole.indexOf(keys[k])>=0){ out.push('['+keys[k]+']'); } }
-    var cta=['获取','领取','在库中','已拥有','下载','立即购买','加入购物车','下单','购买','get','claim','in library','buy','add to cart','place order','sign in','登录'];
+    var cta=['获取','领取','在库中','已拥有','下载','立即购买','加入购物车','add to library','下单','购买','get','claim','in library','buy','add to cart','place order','sign in','登录'];
     var skip=['搜索','商城','探索','愿望清单','礼物','购物车','主页','浏览','支持','返回','语言','登录于'];
     var ctaOut=[], otherOut=[];
-    var ns=document.querySelectorAll('button,a[href],[role="button"],[data-testid]');
-    for(var i=0;i<ns.length;i++){
-      var e=ns[i];
-      if(e.offsetParent===null){ continue; }
-      var t=norm(e.textContent);
-      if(!t){ t=norm(e.getAttribute&&e.getAttribute('aria-label')); }
-      if(!t||t.length>60){ continue; }
-      var isCta=false, isSkip=false;
-      for(var c=0;c<cta.length;c++){ if(t.indexOf(cta[c])>=0){ isCta=true; break; } }
-      if(!isCta){ for(var s=0;s<skip.length;s++){ if(t.indexOf(skip[s])>=0){ isSkip=true; break; } } }
-      if(isSkip){ continue; }
-      if(ctaOut.indexOf(t)<0&&otherOut.indexOf(t)<0){ if(isCta){ ctaOut.push(t); } else { otherOut.push(t); } }
+    for(var d1=0;d1<DOCS.length;d1++){
+      var ns=DOCS[d1].querySelectorAll('button,a[href],[role="button"],[data-testid]');
+      for(var i=0;i<ns.length;i++){
+        var e=ns[i];
+        if(e.offsetParent===null){ continue; }
+        var t=norm(e.textContent);
+        if(!t){ t=norm(e.getAttribute&&e.getAttribute('aria-label')); }
+        if(!t||t.length>60){ continue; }
+        var isCta=false, isSkip=false;
+        for(var c=0;c<cta.length;c++){ if(t.indexOf(cta[c])>=0){ isCta=true; break; } }
+        if(!isCta){ for(var s=0;s<skip.length;s++){ if(t.indexOf(skip[s])>=0){ isSkip=true; break; } } }
+        if(isSkip){ continue; }
+        if(ctaOut.indexOf(t)<0&&otherOut.indexOf(t)<0){ if(isCta){ ctaOut.push(t); } else { otherOut.push(t); } }
+      }
     }
     out=out.concat(ctaOut.slice(0,6)).concat(otherOut.slice(0,8));
     var h1=document.querySelector('h1');

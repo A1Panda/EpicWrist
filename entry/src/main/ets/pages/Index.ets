@@ -166,8 +166,10 @@ struct Index {
   // 上次免费列表拉取失败时刻：用于失败冷却，避免弱网下每次回前台都重新等一次超时
   private loadFailAt: number = 0;
   // “已入库标题”的归一化集合（claimedTitles + ownedTitles）：isClaimed 一次查表即可，
-  // 既避免每次渲染都做 O(n*m) 比对，又能容忍两边来源的写法差异
-  private ownedNormSet: Set<string> = new Set<string>();
+  // 既避免每次渲染都做 O(n*m) 比对，又能容忍两边来源的写法差异。
+  // 必须声明为 @State：普通字段被改动不会触发界面刷新，否则会出现
+  // “领取成功已入库，但游戏卡片仍显示可点击的自动领取”——因为名单变了界面却没重渲染。
+  @State ownedNormSet: Set<string> = new Set<string>();
   private seenFree: string[] = [];
   private prefReady: boolean = false;
   // 上次历史“联网刷新”时刻：回前台/切页按 HIST_REFRESH_GAP_MS 节流，避免弱网下频繁联网
@@ -1371,7 +1373,7 @@ struct Index {
               .animation(this.entAnim(0, 1))
             ForEach(this.nowList, (item: GameItem, idx: number) => {
               this.GameCard(item, 2 + idx)
-            }, (item: GameItem) => item.title + item.sub)
+            }, (item: GameItem) => item.title + item.sub + (this.isClaimed(item.title) ? '|1' : '|0'))
           }
           .width('100%')
         }
@@ -1387,7 +1389,7 @@ struct Index {
               .animation(this.entAnim(0, this.nowList.length > 0 ? this.nowList.length + 2 : 1))
             ForEach(this.soonList, (item: GameItem, idx: number) => {
               this.GameCard(item, (this.nowList.length > 0 ? this.nowList.length + 3 : 2) + idx)
-            }, (item: GameItem) => item.title + item.sub)
+            }, (item: GameItem) => item.title + item.sub + (this.isClaimed(item.title) ? '|1' : '|0'))
           }
           .width('100%')
         }
@@ -1599,10 +1601,10 @@ struct Index {
                 .animation(this.entAnim(1, gi * 2 + 1))
               ForEach(g.items, (h: HistItem, ci: number) => {
                 this.HistoryCard(h, gi * 2 + 2 + ci)
-              }, (h: HistItem) => h.t + h.seenMs)
+              }, (h: HistItem) => h.t + h.seenMs + (this.isClaimed(h.t) ? '|1' : '|0'))
             }
             .width('100%')
-          }, (g: HistGroup) => g.label)
+          }, (g: HistGroup) => g.label + '|' + g.items.filter((h: HistItem) => this.isClaimed(h.t)).length)
           // 还有更多未展示时给出提示；滑到此处触发 onReachEnd 追加下一页
           if (this.histShown.length < this.histList.length) {
             Text('上滑加载更多 · 已显示 ' + this.histShown.length + ' / ' + this.histList.length)
