@@ -160,8 +160,10 @@ class HistDataSource implements IDataSource {
   }
 }
 
-// 把可见历史条目展开成“月份标题 + 卡片”扁平行（按月分组：同月只在首条前插入一个标题行）
-function histRowsOf(list: HistItem[]): HistRow[] {
+// 把可见历史条目展开成“月份标题 + 卡片”扁平行（按月分组：同月只在首条前插入一个标题行）。
+// 卡片行 key 带上“是否已领取”状态：与游戏列表 ForEach 同一思路——领取状态变化后 key 变化，
+// LazyForEach 才会重建该行，卡片立即从“免费中”刷新为“已领取”。
+function histRowsOf(list: HistItem[], isClaimed: (title: string) => boolean): HistRow[] {
   const rows: HistRow[] = [];
   let lastKey: string = '';
   for (let i = 0; i < list.length; i++) {
@@ -177,7 +179,7 @@ function histRowsOf(list: HistItem[]): HistRow[] {
       lastKey = key;
     }
     const row: HistRow = new HistRow();
-    row.key = 'I|' + it.t + '|' + it.startMs + '|' + it.seenMs;
+    row.key = 'I|' + it.t + '|' + it.startMs + '|' + it.seenMs + (isClaimed(it.t) ? '|1' : '|0');
     row.item = it;
     row.rank = i + 1;
     rows.push(row);
@@ -232,8 +234,10 @@ struct Index {
   // 上次免费列表拉取失败时刻：用于失败冷却，避免弱网下每次回前台都重新等一次超时
   private loadFailAt: number = 0;
   // “已入库标题”的归一化集合（claimedTitles + ownedTitles）：isClaimed 一次查表即可，
-  // 既避免每次渲染都做 O(n*m) 比对，又能容忍两边来源的写法差异
-  private ownedNormSet: Set<string> = new Set<string>();
+  // 既避免每次渲染都做 O(n*m) 比对，又能容忍两边来源的写法差异。
+  // 必须声明为 @State：普通字段被改动不会触发界面刷新，否则会出现
+  // “领取成功已入库，但游戏卡片仍显示可点击的自动领取”——因为名单变了界面却没重渲染。
+  @State ownedNormSet: Set<string> = new Set<string>();
   private seenFree: string[] = [];
   private prefReady: boolean = false;
   // 上次历史“联网刷新”时刻：回前台/切页按 HIST_REFRESH_GAP_MS 节流，避免弱网下频繁联网
@@ -530,6 +534,8 @@ struct Index {
       }
     }
     this.ownedNormSet = s;
+    // 已领取状态变化后同步刷新历史懒加载行（key 含领取状态），让历史卡片立即显示“已领取”
+    this.syncHistDS();
   }
 
   // 点击卡片“去领取/自动领取”：按当前领取方式分发
@@ -692,7 +698,7 @@ struct Index {
 
   // 可见窗口变化后同步懒加载行数据（按月分组标题 + 卡片）
   private syncHistDS(): void {
-    this.histDS.setRows(histRowsOf(this.histShown));
+    this.histDS.setRows(histRowsOf(this.histShown, (title: string): boolean => this.isClaimed(title)));
   }
 
   // 两个历史数组内容是否一致（只比较长度与首尾项，避免回前台时把列表重置到顶部造成跳动）
@@ -1437,7 +1443,7 @@ struct Index {
               .animation(this.entAnim(0, 1))
             ForEach(this.nowList, (item: GameItem, idx: number) => {
               this.GameCard(item, 2 + idx)
-            }, (item: GameItem) => item.title + item.sub)
+            }, (item: GameItem) => item.title + item.sub + (this.isClaimed(item.title) ? '|1' : '|0'))
           }
           .width('100%')
         }
@@ -1453,7 +1459,7 @@ struct Index {
               .animation(this.entAnim(0, this.nowList.length > 0 ? this.nowList.length + 2 : 1))
             ForEach(this.soonList, (item: GameItem, idx: number) => {
               this.GameCard(item, (this.nowList.length > 0 ? this.nowList.length + 3 : 2) + idx)
-            }, (item: GameItem) => item.title + item.sub)
+            }, (item: GameItem) => item.title + item.sub + (this.isClaimed(item.title) ? '|1' : '|0'))
           }
           .width('100%')
         }
