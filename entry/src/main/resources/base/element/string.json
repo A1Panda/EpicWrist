@@ -19,6 +19,30 @@
     {
       "name": "read_calendar_reason",
       "value": "用于读取本应用写入的日历日程，避免重复添加"
+    },
+    {
+      "name": "EntryFormAbility_desc",
+      "value": "桌面卡片：展示本周 EPIC 免费游戏与截止时间"
+    },
+    {
+      "name": "EntryFormAbility_label",
+      "value": "EPIC 喜加一"
+    },
+    {
+      "name": "widget_display_name",
+      "value": "本周免费游戏"
+    },
+    {
+      "name": "widget_desc",
+      "value": "展示本周 EPIC 免费游戏、截止时间与入库状态"
+    },
+    {
+      "name": "widget_1x2_display_name",
+      "value": "本周免费（横条）"
+    },
+    {
+      "name": "widget_1x2_desc",
+      "value": "1×2 横条卡片：展示本周免费数量、首款游戏与截止时间"
     }
   ]
 }

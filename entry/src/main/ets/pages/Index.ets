@@ -3,7 +3,7 @@ import { uiMaterial } from '@kit.ArkUI';
 import { notificationManager } from '@kit.NotificationKit';
 import { workScheduler } from '@kit.BackgroundTasksKit';
 import { motion } from '@kit.MultimodalAwarenessKit';
-import { THEME_FOLLOW, THEME_LIGHT, THEME_DARK, AppPal, appPal, applyModeAndRefreshChrome } from '../common/Theme';
+import { THEME_FOLLOW, THEME_LIGHT, THEME_DARK, AppPal, appPal, modeIsDark, applyModeAndRefreshChrome } from '../common/Theme';
 import {
   WORK_ID,
   WORK_ABILITY,
@@ -38,10 +38,27 @@ import {
   LastLists,
   readLastMobile,
   saveLastMobile,
-  addFreeToCalendar
+  addFreeToCalendar,
+  fmtDuration,
+  fmtUsd,
+  normTitle,
+  histMatch,
+  HIST_FILTER_ALL,
+  HIST_FILTER_CLAIMED,
+  HIST_FILTER_UNCLAIMED,
+  readFailedTasks,
+  readHideClaimed,
+  saveHideClaimed,
+  readWeeklyOn,
+  enableWeeklyRemind,
+  disableWeeklyRemind,
+  saveWeeklyDoneKey,
+  weeklyEditionKey
 } from '../common/EpicFree';
 import { HistItem, recordFreeNow, readHistoryMerged, readHistoryMergedCached, backfillHistCovers, currentMobileFree } from '../common/FreeHistory';
+import { updateAllForms } from '../common/WidgetData';
 import { appendLog } from '../common/Log';
+import BuildProfile from 'BuildProfile';
 
 // ================= 配色（系统沉浸光感适配：近黑冷底 + 官方模糊材质层） =================
 // 光效全部走官方方案：设置面板=系统模糊材质（backgroundBlurStyle）、底部栏=系统材质（systemMaterial）；
@@ -59,16 +76,6 @@ const HIST_REFRESH_GAP_MS: number = 30 * 60 * 1000;
 // 免费列表拉取失败后的冷却：弱网/断网时避免每次回前台都重新发起请求（最长十几秒），
 // 冷却期内沿用已有缓存/失败态展示；用户点“重试”会手动绕过冷却立刻再试。
 const LOAD_FAIL_COOLDOWN_MS: number = 60 * 1000;
-// 标题归一化：账号同步回来的标题与历史标题来源不同，写法常有差异
-// （如「Down in Bermuda（逃出百慕大）」vs「Down in Bermuda」、全/半角括号、大小写与标点），
-// 统一去掉括号补充说明与非字母数字字符后再比对，避免“明明已入库却匹配不上”。
-function normTitle(s: string): string {
-  let t: string = s.toLowerCase();
-  t = t.replace(/[（(][^）)]*[）)]/g, '');
-  t = t.replace(/[^a-z0-9\u4e00-\u9fa5]/g, '');
-  return t;
-}
-
 // ================= “沉浸光效强度”三档（0=柔和 1=标准 2=增强，默认标准） =================
 // 档位作用于底部栏的系统材质（style+玻璃着色+触点光）与悬浮按钮的磨砂档位，两者外观保持一致。
 // 列表卡片已不使用光效，统一走不透明纯色底以保证长列表性能；数值均取系统材质枚举与官方光效的合法档。
@@ -251,6 +258,23 @@ struct Index {
   private histFillBusy: boolean = false;
   // 历史列表懒加载数据源（与 histShown 同步，随可见窗口变化刷新）
   private histDS: HistDataSource = new HistDataSource();
+  // 封面图加载失败的 URL 集合：失败后回退“标题首字母”占位块，避免卡片出现空白/裂图
+  @State brokenImgs: Set<string> = new Set<string>();
+  // 当前时刻（每 30 秒刷新一次）：驱动“现在免费/即将免费”卡片上的剩余倒计时
+  @State nowTick: number = Date.now();
+  private tickTimer: number = -1;
+  // 自动领取未成功的任务（持久化在 preferences，首页给“待补领 N 款 · 一键重试”）
+  @State failedTasks: ClaimTask[] = [];
+  // 游戏页隐藏已领取开关（隐藏后卡片不再展示，但不影响判新/统计）
+  @State hideClaimed: boolean = false;
+  // 每周四更新提醒开关（系统周期提醒）
+  @State weeklyOn: boolean = false;
+  // 历史搜索与筛选：关键词 / 已领取状态（all|claimed|unclaimed） / 开领年份（0=全部）
+  @State histQuery: string = '';
+  @State histFilter: string = HIST_FILTER_ALL;
+  @State histYear: number = 0;
+  // 历史筛选后的完整列表（histShown 只保留其中前若干条，滑到底部再追加）
+  private histView: HistItem[] = [];
 
   aboutToAppear(): void {
     // 握持手监听在 initState 读完好偏好后再按开关决定是否开启
@@ -259,6 +283,7 @@ struct Index {
 
   aboutToDisappear(): void {
     this.stopHoldListen();
+    this.stopTicker();
   }
 
   // ============ 智感握持：跟随握持手把“开始自动领取”按钮自动落到右下/左下 ============
@@ -308,9 +333,6 @@ struct Index {
       this.seenFree = seen;
       const on: boolean = await readNotifyEnabled(ctx);
       this.notifyOn = on;
-      if (on) {
-        this.startBgWork();
-      }
       const cal: boolean = await readCalOn(ctx);
       this.calOn = cal;
       const auto: boolean = await readClaimAuto(ctx);
@@ -326,14 +348,23 @@ struct Index {
       const owned: string[] = await readOwned(ctx);
       this.ownedTitles = owned;
       this.rebuildOwnedSet();
+      const hide: boolean = await readHideClaimed(ctx);
+      this.hideClaimed = hide;
+      const failed: ClaimTask[] = await readFailedTasks(ctx);
+      this.failedTasks = failed;
+      const weekly: boolean = await readWeeklyOn(ctx);
+      this.weeklyOn = weekly;
+      // “新免费提醒”或“每周更新提醒”任一开启，都需要后台周期任务在跑
+      if (on || weekly) {
+        this.startBgWork();
+      }
       // 历史“秒开”：只读本地记录 + 已持久化的第三方缓存，完全不联网。
       // 冷启动因此不会被第三方名单下载（弱网下最长可等十几秒）卡住；
       // 联网补全改到 prefReady 之后由后台刷新做，页面先拿缓存把历史铺出来。
       const hist: HistItem[] = await readHistoryMergedCached(ctx);
       this.histList = hist;
-      // 首次只展示约一页（终点对齐到整月，月份标题不会被截断），其余滑动到底部按需追加
-      this.histShown = hist.slice(0, histAlignMonthEnd(hist, Math.min(HIST_PAGE, hist.length)));
-      this.syncHistDS();
+      // 应用当前搜索/筛选后只展示约一页（终点对齐到整月，月份标题不会被截断），其余下滑追加
+      this.applyHistFilter();
       // 弱网兜底：先读“最近一次成功列表”的本地缓存，有货就先铺出秒开
       const cached: LastLists | null = await readLastLists(ctx);
       if (cached !== null && (cached.nowArr.length > 0 || cached.soonArr.length > 0)) {
@@ -360,6 +391,7 @@ struct Index {
     // 历史名单后台补全：缓存够新时会被 FreeHistory 内部直接命中，不会真正联网；
     // 缓存过期或首次启动才下载，且失败会进冷却，不阻塞上面的首屏秒开。
     this.refreshHistoryNet();
+    this.startTicker();
   }
 
   onPageShow(): void {
@@ -370,8 +402,12 @@ struct Index {
     if (this.gripOn) {
       this.startHoldListen();
     }
-    // 从领取页/浏览器返回时刷新“已领取”名单，让卡片状态同步
+    if (this.curTab === 0) {
+      this.startTicker();
+    }
+    // 从领取页/浏览器返回时刷新“已领取 + 已拥有 + 待补领”名单，让卡片状态同步
     this.refreshClaimed();
+    this.refreshFailed();
     this.loadHistory();
     if (Date.now() - this.lastLoad > REFRESH_GAP_MS) {
       this.load();
@@ -379,8 +415,28 @@ struct Index {
   }
 
   onPageHide(): void {
-    // 页面被其它页面覆盖/退到后台：停掉握持手监听省电，回到页面时再恢复
+    // 页面被其它页面覆盖/退到后台：停掉握持手监听与倒计时计时器省电，回到页面时再恢复
     this.stopHoldListen();
+    this.stopTicker();
+  }
+
+  // 倒计时计时器：每 30 秒刷新一次 nowTick；卡片 ForEach key 带“分钟桶”，
+  // 时间变化后重建可见卡片，倒计时文字随之更新（避免整页每秒重绘）
+  private startTicker(): void {
+    this.nowTick = Date.now();
+    if (this.tickTimer >= 0) {
+      return;
+    }
+    this.tickTimer = setInterval(() => {
+      this.nowTick = Date.now();
+    }, 30000);
+  }
+
+  private stopTicker(): void {
+    if (this.tickTimer >= 0) {
+      clearInterval(this.tickTimer);
+      this.tickTimer = -1;
+    }
   }
 
   load(manual?: boolean): void {
@@ -474,6 +530,7 @@ struct Index {
     this.checkNewFree(pcNowArr);
     this.nowList = nowArr;
     this.soonList = soonArr;
+    this.nowTick = Date.now();
     this.lastLoad = Date.now();
     // 本次拉取成功：清掉失败冷却，让后续自动/手动刷新恢复正常节奏
     this.loadFailAt = 0;
@@ -482,6 +539,8 @@ struct Index {
     this.loading = false;
     // 成功即回写“最近一次成功列表”缓存，供以后弱网/离线时兜底秒开（写失败不影响主流程）
     saveLastLists(this.getUIContext().getHostContext() as common.Context, nowArr, soonArr);
+    // 同步刷新桌面服务卡片（无卡片时零开销）
+    this.pushWidgets();
     // 历史页数据：只把本批 PC“现在免费”并入本地历史（手机免费不入 PC 历史）
     this.recordFreeHistory(pcNowArr);
     // 自动加入日历开启时：新拉到的“即将免费”顺手按开领时刻写成日程并在开领那一刻提醒
@@ -495,7 +554,7 @@ struct Index {
       const fresh: string[] = freshTitles(nowArr, this.seenFree);
       if (this.notifyOn && fresh.length > 0) {
         publishFreeNotice(fresh, true, this.getUIContext().getHostContext() as common.UIAbilityContext).catch(() => {
-          this.getUIContext().getPromptAction().showToast({ message: '新免费游戏已发现，但通知发送失败（可能未授权通知）' });
+          this.toast('新免费游戏已发现，但通知发送失败（可能未授权通知）');
         });
       }
     }
@@ -534,8 +593,9 @@ struct Index {
       }
     }
     this.ownedNormSet = s;
-    // 已领取状态变化后同步刷新历史懒加载行（key 含领取状态），让历史卡片立即显示“已领取”
-    this.syncHistDS();
+    // 已领取状态变化后按当前搜索/筛选条件重建历史行（key 含领取状态），
+    // 让历史卡片立即显示“已领取”、筛选结果与“已领取统计”同步更新
+    this.applyHistFilter();
   }
 
   // 点击卡片“去领取/自动领取”：按当前领取方式分发
@@ -544,11 +604,11 @@ struct Index {
   private tapClaim(item: GameItem): void {
     if (this.claimAuto) {
       if (this.isClaimed(item.title)) {
-        this.getUIContext().getPromptAction().showToast({ message: '该游戏已在库中' });
+        this.toast('该游戏已在库中');
         return;
       }
       if (item.claim.length === 0) {
-        this.getUIContext().getPromptAction().showToast({ message: '暂无可用的领取地址' });
+        this.toast('暂无可用的领取地址');
         return;
       }
       const one: ClaimTask = { t: item.title, url: item.claim };
@@ -561,7 +621,7 @@ struct Index {
   // 长按“已领取”卡片：强制重新进入自动领取（用于之前被误标为已领取、想重领的情况）
   private forceClaim(item: GameItem): void {
     if (item.claim.length === 0) {
-      this.getUIContext().getPromptAction().showToast({ message: '暂无可用的领取地址' });
+      this.toast('暂无可用的领取地址');
       return;
     }
     const one: ClaimTask = { t: item.title, url: item.claim };
@@ -575,7 +635,7 @@ struct Index {
       entities: ['entity.system.browsable'],
       uri: url
     }).catch(() => {
-      this.getUIContext().getPromptAction().showToast({ message: '未找到可用浏览器，请手动打开领取页' });
+      this.toast('未找到可用浏览器，请手动打开领取页');
     });
   }
 
@@ -585,7 +645,7 @@ struct Index {
       url: 'pages/Claim',
       params: { mode: 'login' }
     }).catch(() => {
-      this.getUIContext().getPromptAction().showToast({ message: '登录页打开失败，请重试' });
+      this.toast('登录页打开失败，请重试');
     });
   }
 
@@ -596,7 +656,7 @@ struct Index {
       url: 'pages/Claim',
       params: { mode: 'sync' }
     }).catch(() => {
-      this.getUIContext().getPromptAction().showToast({ message: '同步页打开失败，请重试' });
+      this.toast('同步页打开失败，请重试');
     });
   }
 
@@ -605,7 +665,7 @@ struct Index {
     this.getUIContext().getRouter().pushUrl({
       url: 'pages/Logs'
     }).catch(() => {
-      this.getUIContext().getPromptAction().showToast({ message: '日志页打开失败，请重试' });
+      this.toast('日志页打开失败，请重试');
     });
   }
 
@@ -618,15 +678,51 @@ struct Index {
       url: 'pages/Claim',
       params: { tasks: JSON.stringify(tasks), mode: 'auto' }
     }).catch(() => {
-      this.getUIContext().getPromptAction().showToast({ message: '领取页打开失败，请重试' });
+      this.toast('领取页打开失败，请重试');
     });
   }
 
-  // 悬浮按钮“开始自动领取”：把当前所有未领取的免费游戏一次性交给会话页批量代领
+  // 悬浮按钮“开始自动领取”：把当前所有未领取的免费游戏一次性交给会话页批量代领，
+  // 同时带上此前失败的“待补领”任务（按标题去重），一轮尽量领全
   private startAutoClaim(): void {
     const tasks: ClaimTask[] = this.pendingTasks();
+    const failed: ClaimTask[] = this.pendingFailed();
+    for (let i = 0; i < failed.length; i++) {
+      let dup: boolean = false;
+      for (let j = 0; j < tasks.length; j++) {
+        if (tasks[j].t === failed[i].t) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup) {
+        tasks.push(failed[i]);
+      }
+    }
     if (tasks.length === 0) {
-      this.getUIContext().getPromptAction().showToast({ message: '当前没有待领取的免费游戏' });
+      this.toast('当前没有待领取的免费游戏');
+      return;
+    }
+    this.pushClaimSession(tasks);
+  }
+
+  // 待补领任务：失败记录里排除已经入库（手动领过/账号同步过）的条目
+  private pendingFailed(): ClaimTask[] {
+    const out: ClaimTask[] = [];
+    for (let i = 0; i < this.failedTasks.length; i++) {
+      const t: ClaimTask = this.failedTasks[i];
+      if (t.url.length > 0 && !this.isClaimed(t.t)) {
+        out.push(t);
+      }
+    }
+    return out;
+  }
+
+  // 首页“待补领”一键重试：把失败任务重新交给自动领取会话
+  private retryFailed(): void {
+    const tasks: ClaimTask[] = this.pendingFailed();
+    if (tasks.length === 0) {
+      this.toast('没有待补领的游戏');
       return;
     }
     this.pushClaimSession(tasks);
@@ -638,11 +734,30 @@ struct Index {
     readClaimed(ctx).then((list: string[]) => {
       this.claimedTitles = list;
       this.rebuildOwnedSet();
+      this.pushWidgets();
     }).catch(() => {
     });
     readOwned(ctx).then((list: string[]) => {
       this.ownedTitles = list;
       this.rebuildOwnedSet();
+      this.pushWidgets();
+    }).catch(() => {
+    });
+  }
+
+  // 把当前免费列表 + 已领取状态推送给桌面上的服务卡片（无卡片时内部直接返回）
+  private pushWidgets(): void {
+    if (this.nowList.length === 0 && this.soonList.length === 0) {
+      return;
+    }
+    updateAllForms(this.getUIContext().getHostContext() as common.Context,
+      this.nowList, this.soonList, this.claimedTitles, this.ownedTitles);
+  }
+
+  // 读取自动领取失败留下的“待补领”任务列表
+  private refreshFailed(): void {
+    readFailedTasks(this.getUIContext().getHostContext() as common.Context).then((list: ClaimTask[]) => {
+      this.failedTasks = list;
     }).catch(() => {
     });
   }
@@ -691,9 +806,91 @@ struct Index {
       return;
     }
     this.histList = list;
-    this.histShown = list.slice(0, histAlignMonthEnd(list, Math.min(HIST_PAGE, list.length)));
+    this.applyHistFilter();
+    this.fillVisibleHistCovers();
+  }
+
+  // 按当前搜索关键词 / 领取状态 / 年份重建筛选结果，并重排可见窗口（先只展示约一页）
+  private applyHistFilter(): void {
+    const q: string = this.histQuery;
+    const st: string = this.histFilter;
+    const yr: number = this.histYear;
+    const src: HistItem[] = this.histList;
+    const out: HistItem[] = [];
+    for (let i = 0; i < src.length; i++) {
+      const h: HistItem = src[i];
+      if (histMatch(h.t, h.startMs, this.isClaimed(h.t), q, st, yr)) {
+        out.push(h);
+      }
+    }
+    this.histView = out;
+    const target: number = Math.min(HIST_PAGE, out.length);
+    this.histShown = out.slice(0, histAlignMonthEnd(out, target));
     this.syncHistDS();
     this.fillVisibleHistCovers();
+  }
+
+  // 是否处于“搜索或筛选”状态（此时历史卡片按筛选结果展示，运行时补图暂停）
+  private histFiltered(): boolean {
+    return this.histQuery.trim().length > 0 || this.histFilter !== HIST_FILTER_ALL || this.histYear !== 0;
+  }
+
+  // 搜索框输入（空串视为不限）
+  private setHistQuery(v: string): void {
+    if (this.histQuery === v) {
+      return;
+    }
+    this.histQuery = v;
+    this.applyHistFilter();
+  }
+
+  // 切换“全部 / 已领取 / 未领取”
+  private setHistStatus(v: string): void {
+    if (this.histFilter === v) {
+      return;
+    }
+    this.histFilter = v;
+    this.applyHistFilter();
+  }
+
+  // 切换开领年份（0=全部年份）
+  private setHistYear(y: number): void {
+    if (this.histYear === y) {
+      return;
+    }
+    this.histYear = y;
+    this.applyHistFilter();
+  }
+
+  // 一键清除全部搜索/筛选条件
+  private clearHistFilter(): void {
+    if (!this.histFiltered()) {
+      return;
+    }
+    this.histQuery = '';
+    this.histFilter = HIST_FILTER_ALL;
+    this.histYear = 0;
+    this.applyHistFilter();
+  }
+
+  // 年份筛选可选项：0（全部年份）在前，其余按开领年份倒序去重
+  private histYearOptions(): number[] {
+    const years: number[] = [0];
+    const src: HistItem[] = this.histList;
+    for (let i = 0; i < src.length; i++) {
+      const y: number = new Date(src[i].startMs).getFullYear();
+      if (years.indexOf(y) < 0) {
+        years.push(y);
+      }
+    }
+    // 除 0 外按年份倒序（最新年份在前）
+    const tail: number[] = years.slice(1);
+    tail.sort((a: number, b: number): number => b - a);
+    const out: number[] = [0];
+    for (let i = 0; i < tail.length; i++) {
+      out.push(tail[i]);
+    }
+    return out;
   }
 
   // 可见窗口变化后同步懒加载行数据（按月分组标题 + 卡片）
@@ -718,13 +915,13 @@ struct Index {
   }
 
   // 滑到历史列表底部：再追加约一页（终点对齐整月，不会把某月切成两段重复标题；
-  // 数据总量见 histList，展示窗口见 histShown）
+  // 筛选结果总量见 histView，展示窗口见 histShown）
   private loadMoreHistory(): void {
-    if (this.histShown.length >= this.histList.length) {
+    if (this.histShown.length >= this.histView.length) {
       return;
     }
-    const target: number = Math.min(this.histList.length, this.histShown.length + HIST_PAGE);
-    this.histShown = this.histList.slice(0, histAlignMonthEnd(this.histList, target));
+    const target: number = Math.min(this.histView.length, this.histShown.length + HIST_PAGE);
+    this.histShown = this.histView.slice(0, histAlignMonthEnd(this.histView, target));
     this.syncHistDS();
     // 窗口变大了：顺手给新进入可见范围的缺图条目补封面
     this.fillVisibleHistCovers();
@@ -736,6 +933,10 @@ struct Index {
   // 补齐后若确有条目变化才重建列表，保持滚动位置与按月分组稳定。
   private fillVisibleHistCovers(): void {
     if (this.histFillBusy) {
+      return;
+    }
+    // 搜索/筛选状态下可见条目不是 histList 的前缀，跳过运行时补图（缓存封面照常生效）
+    if (this.histFiltered()) {
       return;
     }
     if (this.curTab !== 1 || this.histShown.length === 0 || this.histList.length === 0) {
@@ -762,6 +963,7 @@ struct Index {
       }
       if (changed) {
         this.histList = list;
+        this.histView = list;
         this.histShown = list.slice(0, limit);
         this.syncHistDS();
       }
@@ -801,6 +1003,12 @@ struct Index {
   private switchTab(index: number): void {
     if (this.curTab !== index) {
       this.curTab = index;
+    }
+    // 倒计时只在游戏页运行：切走停表省电，切回立即校准并恢复
+    if (index === 0) {
+      this.startTicker();
+    } else {
+      this.stopTicker();
     }
     if (index === 1) {
       // 进入历史页：先给可见窗口补封面（有 busy 去重），再按节流窗口后台补一次名单。
@@ -860,6 +1068,33 @@ struct Index {
   // 卡片按压微缩放：按住 key 匹配时 0.985，其余 1（克制，不位移不改布局）
   private pressScale(key: string): number {
     return this.pressedKey === key ? 0.985 : 1;
+  }
+
+  // 统一轻提示：try/catch 收口（系统接口极端场景会同步抛错），失败不影响主流程
+  private toast(message: string): void {
+    try {
+      this.getUIContext().getPromptAction().showToast({ message: message });
+    } catch (e) {
+    }
+  }
+
+  // 封面加载失败记录：用新 Set 赋值触发界面刷新
+  private imgFailed(url: string): boolean {
+    return this.brokenImgs.has(url);
+  }
+
+  private markImgFailed(url: string): void {
+    if (url.length === 0 || this.brokenImgs.has(url)) {
+      return;
+    }
+    const next: Set<string> = new Set<string>();
+    this.brokenImgs.forEach((u: string) => {
+      next.add(u);
+    });
+    next.add(url);
+    this.brokenImgs = next;
+    // 历史列表在 LazyForEach 中：通知数据源刷新可见行，让失败图片立即换成占位块
+    this.syncHistDS();
   }
 
   // 设置页切换“沉浸光效强度”档位：写偏好 → 更新状态（build 重算三处系统材质参数）
@@ -975,6 +1210,43 @@ struct Index {
     return this.pal().COLOR_SUB;
   }
 
+  // 历史统计：已领取期数（按归一化标题判定入库）
+  private histClaimedCount(): number {
+    let n: number = 0;
+    for (let i = 0; i < this.histList.length; i++) {
+      if (this.isClaimed(this.histList[i].t)) {
+        n++;
+      }
+    }
+    return n;
+  }
+
+  // 历史统计：已领取游戏的原价合计（分；仅本地检测记录带原价，第三方历史无价格）
+  private histSavedCents(): number {
+    let sum: number = 0;
+    for (let i = 0; i < this.histList.length; i++) {
+      const h: HistItem = this.histList[i];
+      if (typeof h.price === 'number' && h.price > 0 && this.isClaimed(h.t)) {
+        sum += h.price;
+      }
+    }
+    return sum;
+  }
+
+  // 历史页副标题：总期数 + 已领取期数 + 已领取省下金额（无数据项自动省略）
+  private histSubtitle(): string {
+    let s: string = 'EPIC 送过的免费游戏 · 共 ' + this.histList.length + ' 期';
+    const c: number = this.histClaimedCount();
+    if (c > 0) {
+      s += ' · 已领取 ' + c + ' 期';
+    }
+    const cents: number = this.histSavedCents();
+    if (cents > 0) {
+      s += ' · 省下 ' + fmtUsd(cents);
+    }
+    return s;
+  }
+
   // 历史条目展示区间：同一年只显 M月d日，跨年份前缀年份避免歧义
   private histRange(h: HistItem): string {
     const s = new Date(h.startMs);
@@ -988,7 +1260,7 @@ struct Index {
   // 点击历史卡片：已领取→重新进入官方游戏页浏览；未领取且仍在免费→走领取流程；其余跳官方页面
   private tapHist(h: HistItem): void {
     if (h.url.length === 0) {
-      this.getUIContext().getPromptAction().showToast({ message: '暂无可用的游戏页面' });
+      this.toast('暂无可用的游戏页面');
       return;
     }
     if (this.isClaimed(h.t)) {
@@ -1088,18 +1360,21 @@ struct Index {
       }
       if (!enabled) {
         this.notifyOn = false;
-        this.getUIContext().getPromptAction().showToast({ message: '需允许通知才能开启后台提醒' });
+        this.toast('需允许通知才能开启后台提醒');
         return;
       }
       const ok: boolean = await this.ensureBgWork();
       if (!ok) {
         this.notifyOn = false;
-        this.getUIContext().getPromptAction().showToast({ message: '后台提醒开启失败，请稍后重试' });
+        this.toast('后台提醒开启失败，请稍后重试');
         return;
       }
       this.notifyOn = true;
     } else {
-      this.cancelBgWork();
+      // 每周更新提醒也依赖同一个后台任务：只有两个开关都关掉时才注销任务
+      if (!this.weeklyOn) {
+        this.cancelBgWork();
+      }
       this.notifyOn = false;
     }
     saveNotifyEnabled(this.getUIContext().getHostContext() as common.Context, this.notifyOn);
@@ -1113,9 +1388,9 @@ struct Index {
     this.claimAuto = auto;
     saveClaimAuto(this.getUIContext().getHostContext() as common.Context, auto);
     if (auto) {
-      this.getUIContext().getPromptAction().showToast({ message: '已开启自动领取：回到游戏页点悬浮按钮开始' });
+      this.toast('已开启自动领取：回到游戏页点悬浮按钮开始');
     } else {
-      this.getUIContext().getPromptAction().showToast({ message: '已切换为跳转领取：点击卡片用浏览器打开' });
+      this.toast('已切换为跳转领取：点击卡片用浏览器打开');
     }
   }
 
@@ -1128,14 +1403,14 @@ struct Index {
     saveGripAdapt(this.getUIContext().getHostContext() as common.Context, on);
     if (on) {
       this.startHoldListen();
-      this.getUIContext().getPromptAction().showToast({ message: '已开启智感握持：按钮自动跟随握持手换角' });
+      this.toast('已开启智感握持：按钮自动跟随握持手换角');
     } else {
       this.stopHoldListen();
       const target: Alignment = this.manualRight ? Alignment.BottomEnd : Alignment.BottomStart;
       if (this.fabAlign !== target) {
         this.fabAlign = target;
       }
-      this.getUIContext().getPromptAction().showToast({ message: '已关闭智感握持：按钮位置可手动选择' });
+      this.toast('已关闭智感握持：按钮位置可手动选择');
     }
   }
 
@@ -1184,18 +1459,18 @@ struct Index {
       const granted: boolean = await this.requestCalPerms();
       if (!granted) {
         this.calOn = false;
-        this.getUIContext().getPromptAction().showToast({ message: '需允许读写日历才能自动加入日程' });
+        this.toast('需允许读写日历才能自动加入日程');
         return;
       }
       this.calOn = true;
       saveCalOn(this.getUIContext().getHostContext() as common.Context, true);
-      this.getUIContext().getPromptAction().showToast({ message: '已开启：按开领时刻写入日历，到点提醒' });
+      this.toast('已开启：按开领时刻写入日历，到点提醒');
       // 若已拉到过“即将免费”，立刻补写一次并提示数量
       this.syncCalToCalendar(true);
     } else {
       this.calOn = false;
       saveCalOn(this.getUIContext().getHostContext() as common.Context, false);
-      this.getUIContext().getPromptAction().showToast({ message: '已关闭：不再自动把免费游戏加入日历' });
+      this.toast('已关闭：不再自动把免费游戏加入日历');
     }
   }
 
@@ -1214,7 +1489,7 @@ struct Index {
       }
       const added: number = await addFreeToCalendar(ctx, copy);
       if (tip && added > 0) {
-        this.getUIContext().getPromptAction().showToast({ message: '已将 ' + added + ' 个即将免费的游戏加入日历' });
+        this.toast('已将 ' + added + ' 个即将免费的游戏加入日历');
       }
     } catch (e) {
       // 权限被收回/系统日历异常：静默跳过，等下次刷新再试
@@ -1227,6 +1502,122 @@ struct Index {
   // 当前是否还有可展示的列表内容（本地缓存或上次成功结果）
   private hasAnyList(): boolean {
     return this.nowList.length > 0 || this.soonList.length > 0;
+  }
+
+  // ================= 游戏页：隐藏已领取 / 倒计时 =================
+
+  // 游戏页“现在免费”实际展示列表：开启“隐藏已领取”后过滤掉已入库条目
+  // （原始 nowList 不动，判新、待领取任务与统计仍按全量计算）
+  private visibleNow(): GameItem[] {
+    if (!this.hideClaimed) {
+      return this.nowList;
+    }
+    const out: GameItem[] = [];
+    for (let i = 0; i < this.nowList.length; i++) {
+      if (!this.isClaimed(this.nowList[i].title)) {
+        out.push(this.nowList[i]);
+      }
+    }
+    return out;
+  }
+
+  // 游戏页“即将免费”实际展示列表（同样受“隐藏已领取”影响）
+  private visibleSoon(): GameItem[] {
+    if (!this.hideClaimed) {
+      return this.soonList;
+    }
+    const out: GameItem[] = [];
+    for (let i = 0; i < this.soonList.length; i++) {
+      if (!this.isClaimed(this.soonList[i].title)) {
+        out.push(this.soonList[i]);
+      }
+    }
+    return out;
+  }
+
+  // 卡片倒计时文案：现在免费→“剩 X”（按 endMs）；即将免费→“X后开领”（按 startMs）
+  private countdownText(item: GameItem): string {
+    const now: number = this.nowTick;
+    if (typeof item.endMs === 'number' && item.endMs > 0) {
+      if (item.endMs <= now) {
+        return '本期已结束';
+      }
+      return '剩 ' + fmtDuration(item.endMs - now);
+    }
+    if (item.claim.length === 0 && item.startMs > now) {
+      return fmtDuration(item.startMs - now) + '后开领';
+    }
+    return '';
+  }
+
+  // 倒计时颜色：24 小时内结束用警示色，其余次要色
+  private countdownColor(item: GameItem): string {
+    if (typeof item.endMs === 'number' && item.endMs > 0 && item.endMs - this.nowTick <= 24 * 3600 * 1000) {
+      return this.pal().COLOR_WARN;
+    }
+    return this.pal().COLOR_SUB;
+  }
+
+  // 设置页切换“隐藏已领取”：立即刷新游戏页卡片并持久化
+  private setHideClaimed(on: boolean): void {
+    if (this.hideClaimed === on) {
+      return;
+    }
+    this.hideClaimed = on;
+    saveHideClaimed(this.getUIContext().getHostContext() as common.Context, on);
+    this.toast(on ? '已隐藏已领取的游戏' : '已恢复显示全部游戏');
+  }
+
+  // 设置页切换“每周四更新提醒”：复用后台周期任务，每期（周四起算的免费周）首次触发时发一条通知。
+  // 不再使用系统提醒代理（其单应用提醒配额受限，会报 1700002 无法开启）。
+  private async setWeekly(on: boolean): Promise<void> {
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    if (on) {
+      // 通知权限是前提：未开启时先请求授权（与“新免费提醒”同一流程）
+      let enabled: boolean = false;
+      try {
+        enabled = await notificationManager.isNotificationEnabled();
+        if (!enabled) {
+          await notificationManager.requestEnableNotification(ctx);
+          enabled = await notificationManager.isNotificationEnabled();
+        }
+      } catch (e) {
+        enabled = false;
+      }
+      if (!enabled) {
+        this.weeklyOn = false;
+        this.toast('需允许通知才能开启每周提醒');
+        return;
+      }
+      const err: string = await enableWeeklyRemind(ctx);
+      if (err.length > 0) {
+        this.weeklyOn = false;
+        appendLog(ctx, '每周提醒', '开启失败：' + err);
+        this.toast('每周提醒开启失败：' + err);
+        return;
+      }
+      // 注册/确保后台周期任务在跑（与“新免费检测”共用同一个 WorkScheduler 任务）
+      const ok: boolean = await this.ensureBgWork();
+      if (!ok) {
+        await disableWeeklyRemind(ctx);
+        this.weeklyOn = false;
+        appendLog(ctx, '每周提醒', '后台任务注册失败');
+        this.toast('后台任务注册失败，请稍后重试');
+        return;
+      }
+      // 当前期次记为已提醒，避免刚开启就立刻弹一次；下一期（下周四起）才会提醒
+      await saveWeeklyDoneKey(ctx, weeklyEditionKey(Date.now()));
+      this.weeklyOn = true;
+      appendLog(ctx, '每周提醒', '已开启每周更新提醒（后台任务触发）');
+      this.toast('已开启：每周四后台提醒本周免费更新');
+      return;
+    }
+    await disableWeeklyRemind(ctx);
+    if (!this.notifyOn) {
+      this.cancelBgWork();
+    }
+    this.weeklyOn = false;
+    this.toast('已关闭每周更新提醒');
   }
 
   // 刷新失败但内容仍在：标题区副标题换一行状态提示（文案等长换色，不增加元素、不挤动布局）
@@ -1268,7 +1659,8 @@ struct Index {
         Text(this.failed ? '重试' : '刷新')
           .fontSize(14)
           .fontColor(this.pal().COLOR_ACCENT)
-          .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+          .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+          .accessibilityText(this.failed ? '重试加载免费游戏' : '刷新免费游戏列表')
           .onClick(() => {
             // 手动触发：绕过失败冷却，立刻再试一次
             this.load(true);
@@ -1338,11 +1730,28 @@ struct Index {
 
   // ================= 游戏列表 =================
 
+  // 封面占位块：无封面图或图片加载失败时显示“标题首字母”，保证卡片版式一致
+  @Builder
+  CoverFallback(title: string) {
+    Column() {
+      Text(title.length > 0 ? title.charAt(0).toUpperCase() : '?')
+        .fontSize(24)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.pal().COLOR_IMG_FG)
+    }
+    .width(100)
+    .height(62)
+    .borderRadius(10)
+    .backgroundColor(this.pal().COLOR_IMG_BG)
+    .justifyContent(FlexAlign.Center)
+    .margin({ right: 12 })
+  }
+
   @Builder
   GameCard(item: GameItem, rank: number) {
     Stack() {
       Row() {
-        if (item.img.length > 0) {
+        if (item.img.length > 0 && !this.imgFailed(item.img)) {
           Image(item.img)
             .width(100)
             .height(62)
@@ -1350,6 +1759,12 @@ struct Index {
             .objectFit(ImageFit.Cover)
             .backgroundColor(this.pal().COLOR_IMG_BG)
             .margin({ right: 12 })
+            .onError(() => {
+              this.markImgFailed(item.img);
+            })
+            .accessibilityText(item.title + ' 封面')
+        } else {
+          this.CoverFallback(item.title)
         }
 
         Column({ space: 4 }) {
@@ -1365,6 +1780,14 @@ struct Index {
             .fontColor(this.pal().COLOR_SUB)
             .maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
+          // 倒计时：现在免费按截止时刻显示“剩 X”，即将免费按开领时刻显示“X后开领”
+          if (this.countdownText(item).length > 0) {
+            Text(this.countdownText(item))
+              .fontSize(12)
+              .fontColor(this.countdownColor(item))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
@@ -1376,10 +1799,11 @@ struct Index {
               .fontSize(12)
               .fontWeight(FontWeight.Medium)
               .fontColor(this.pal().COLOR_SUB)
-              .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+              .padding({ left: 14, right: 14, top: 10, bottom: 10 })
               .backgroundColor(this.pal().COLOR_BADGE)
               .borderRadius(16)
               .margin({ left: 10 })
+              .accessibilityText(item.title + ' 已领取，点击浏览，长按可重新领取')
               .onClick(() => {
                 this.openBrowser(item.claim);
               })
@@ -1395,10 +1819,11 @@ struct Index {
               .fontSize(12)
               .fontWeight(FontWeight.Medium)
               .fontColor('#FFFFFF')
-              .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+              .padding({ left: 14, right: 14, top: 10, bottom: 10 })
               .backgroundColor(this.pal().COLOR_ACCENT)
               .borderRadius(16)
               .margin({ left: 10 })
+              .accessibilityText((this.claimAuto ? '自动领取 ' : '去领取 ') + item.title)
               .onClick(() => {
                 this.tapClaim(item);
               })
@@ -1429,6 +1854,56 @@ struct Index {
   }
 
   @Builder
+  ClaimRetryBar() {
+    if (this.pendingFailed().length > 0) {
+      Column() {
+        Row() {
+          Column({ space: 2 }) {
+            Text('待补领 ' + this.pendingFailed().length + ' 款')
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.pal().COLOR_TEXT)
+            Text('上次自动领取未成功，点此一键重试')
+              .fontSize(12)
+              .fontColor(this.pal().COLOR_SUB)
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          Text('重试')
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#FFFFFF')
+            .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+            .backgroundColor(this.pal().COLOR_ACCENT)
+            .borderRadius(14)
+            .margin({ left: 10 })
+        }
+        .width('100%')
+        .padding({ left: 14, right: 12, top: 10, bottom: 10 })
+        .backgroundColor(this.pal().COLOR_CARD_SOLID)
+        .border({ width: 1, color: this.pal().COLOR_HAIR })
+        .borderRadius(14)
+        .scale({ x: this.pressScale('RetryBar'), y: this.pressScale('RetryBar') })
+        .animation({ duration: 160, curve: Curve.FastOutSlowIn })
+        .onTouch((e: TouchEvent) => {
+          if (e.type === TouchType.Down) {
+            this.pressedKey = 'RetryBar';
+          } else if ((e.type === TouchType.Up || e.type === TouchType.Cancel) && this.pressedKey === 'RetryBar') {
+            this.pressedKey = '';
+          }
+        })
+        .onClick(() => {
+          this.retryFailed();
+        })
+        .accessibilityText('待补领 ' + this.pendingFailed().length + ' 款，点击重试')
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, bottom: 6 })
+    }
+  }
+
+  @Builder
   ListPanel() {
     Scroll() {
       Column({ space: 24 }) {
@@ -1441,9 +1916,20 @@ struct Index {
               .opacity(this.entOpacity(0))
               .translate({ y: this.entRise(0) })
               .animation(this.entAnim(0, 1))
-            ForEach(this.nowList, (item: GameItem, idx: number) => {
+            if (this.visibleNow().length === 0) {
+              Text('本周免费均已领取')
+                .fontSize(12)
+                .fontColor(this.pal().COLOR_SUB)
+                .width('100%')
+                .padding({ top: 2, bottom: 2 })
+                .opacity(this.entOpacity(0))
+                .translate({ y: this.entRise(0) })
+                .animation(this.entAnim(0, 2))
+            }
+            ForEach(this.visibleNow(), (item: GameItem, idx: number) => {
               this.GameCard(item, 2 + idx)
-            }, (item: GameItem) => item.title + item.sub + (this.isClaimed(item.title) ? '|1' : '|0'))
+            }, (item: GameItem) => item.title + item.sub + (this.isClaimed(item.title) ? '|1' : '|0') +
+              (this.imgFailed(item.img) ? '|f' : '') + '|m' + Math.floor(this.nowTick / 60000))
           }
           .width('100%')
         }
@@ -1457,9 +1943,20 @@ struct Index {
               .opacity(this.entOpacity(0))
               .translate({ y: this.entRise(0) })
               .animation(this.entAnim(0, this.nowList.length > 0 ? this.nowList.length + 2 : 1))
-            ForEach(this.soonList, (item: GameItem, idx: number) => {
+            if (this.visibleSoon().length === 0) {
+              Text('即将上线的游戏均已领取')
+                .fontSize(12)
+                .fontColor(this.pal().COLOR_SUB)
+                .width('100%')
+                .padding({ top: 2, bottom: 2 })
+                .opacity(this.entOpacity(0))
+                .translate({ y: this.entRise(0) })
+                .animation(this.entAnim(0, 2))
+            }
+            ForEach(this.visibleSoon(), (item: GameItem, idx: number) => {
               this.GameCard(item, (this.nowList.length > 0 ? this.nowList.length + 3 : 2) + idx)
-            }, (item: GameItem) => item.title + item.sub + (this.isClaimed(item.title) ? '|1' : '|0'))
+            }, (item: GameItem) => item.title + item.sub + (this.isClaimed(item.title) ? '|1' : '|0') +
+              (this.imgFailed(item.img) ? '|f' : '') + '|m' + Math.floor(this.nowTick / 60000))
           }
           .width('100%')
         }
@@ -1501,8 +1998,7 @@ struct Index {
           .fontSize(22)
           .fontWeight(FontWeight.Medium)
           .fontColor(this.pal().COLOR_TEXT)
-        Text('EPIC 送过的免费游戏 · 共 ' + this.histList.length + ' 期' +
-          (this.ownedTitles.length > 0 ? ' · 已同步 ' + this.ownedTitles.length + ' 条' : ''))
+        Text(this.histSubtitle())
           .fontSize(12)
           .fontColor(this.pal().COLOR_SUB)
           .maxLines(1)
@@ -1516,10 +2012,11 @@ struct Index {
         .fontSize(12)
         .fontWeight(FontWeight.Medium)
         .fontColor(this.pal().COLOR_ACCENT)
-        .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+        .padding({ left: 12, right: 12, top: 9, bottom: 9 })
         .backgroundColor(this.pal().COLOR_BADGE)
         .borderRadius(15)
         .margin({ left: 10 })
+        .accessibilityText('同步已拥有的游戏')
         .onClick(() => {
           this.pushSyncOwned();
         })
@@ -1537,12 +2034,103 @@ struct Index {
     .animation(this.entAnim(1, 0))
   }
 
+  // 历史筛选条：搜索框 + 领取状态 + 开领年份（横向滚动），风格与卡片一致（纯色底 + 细描边）
+  @Builder
+  HistoryFilter() {
+    Column({ space: 10 }) {
+      Row() {
+        TextInput({ text: this.histQuery, placeholder: '搜索游戏名' })
+          .placeholderColor(this.pal().COLOR_SUB)
+          .fontColor(this.pal().COLOR_TEXT)
+          .fontSize(14)
+          .backgroundColor(Color.Transparent)
+          .caretColor(this.pal().COLOR_ACCENT)
+          .height(38)
+          .layoutWeight(1)
+          .padding({ left: 0, right: 0 })
+          .onChange((v: string) => {
+            this.setHistQuery(v);
+          })
+        if (this.histQuery.length > 0) {
+          Text('清除')
+            .fontSize(12)
+            .fontColor(this.pal().COLOR_ACCENT)
+            .padding({ left: 10, right: 2, top: 9, bottom: 9 })
+            .onClick(() => {
+              this.setHistQuery('');
+            })
+        }
+      }
+      .width('100%')
+      .padding({ left: 12, right: 10 })
+      .backgroundColor(this.pal().COLOR_CARD_SOLID)
+      .border({ width: 1, color: this.pal().COLOR_HAIR })
+      .borderRadius(12)
+
+      Row({ space: 8 }) {
+        this.HistStatusChip('全部', HIST_FILTER_ALL)
+        this.HistStatusChip('已领取', HIST_FILTER_CLAIMED)
+        this.HistStatusChip('未领取', HIST_FILTER_UNCLAIMED)
+      }
+      .width('100%')
+
+      Scroll() {
+        Row({ space: 8 }) {
+          ForEach(this.histYearOptions(), (y: number) => {
+            this.HistYearChip(y)
+          }, (y: number) => 'hy' + y)
+        }
+      }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .width('100%')
+      .height(34)
+      .align(Alignment.Start)
+    }
+    .width('100%')
+    .padding({ left: 16, right: 16, top: 2, bottom: 10 })
+    .opacity(this.entOpacity(1))
+    .translate({ y: this.entRise(1) })
+    .animation(this.entAnim(1, 1))
+  }
+
+  // 历史“领取状态”筛选项
+  @Builder
+  HistStatusChip(label: string, value: string) {
+    Text(label)
+      .fontSize(12)
+      .fontWeight(this.histFilter === value ? FontWeight.Medium : FontWeight.Normal)
+      .fontColor(this.histFilter === value ? '#FFFFFF' : this.pal().COLOR_SUB)
+      .textAlign(TextAlign.Center)
+      .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+      .backgroundColor(this.histFilter === value ? this.pal().COLOR_ACCENT : this.pal().COLOR_BADGE)
+      .borderRadius(15)
+      .onClick(() => {
+        this.setHistStatus(value);
+      })
+  }
+
+  // 历史“开领年份”筛选项（0=全部年份）
+  @Builder
+  HistYearChip(y: number) {
+    Text(y === 0 ? '全部年份' : y + '年')
+      .fontSize(12)
+      .fontWeight(this.histYear === y ? FontWeight.Medium : FontWeight.Normal)
+      .fontColor(this.histYear === y ? '#FFFFFF' : this.pal().COLOR_SUB)
+      .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+      .backgroundColor(this.histYear === y ? this.pal().COLOR_ACCENT : this.pal().COLOR_BADGE)
+      .borderRadius(14)
+      .onClick(() => {
+        this.setHistYear(y);
+      })
+  }
+
   // 历史单卡：右侧状态用“色字”区分（绿=已领取 蓝=免费中 灰=已结束），不做跳动的标签布局
   @Builder
   HistoryCard(h: HistItem, rank: number) {
     Stack() {
       Row() {
-        if (h.img.length > 0) {
+        if (h.img.length > 0 && !this.imgFailed(h.img)) {
           Image(h.img)
             .width(100)
             .height(62)
@@ -1550,20 +2138,13 @@ struct Index {
             .objectFit(ImageFit.Cover)
             .backgroundColor(this.pal().COLOR_IMG_BG)
             .margin({ right: 12 })
+            .onError(() => {
+              this.markImgFailed(h.img);
+            })
+            .accessibilityText(h.t + ' 封面')
         } else {
-          // 第三方历史源不提供封面图：显示“标题首字母”占位块，保证卡片版式与本地记录一致
-          Column() {
-            Text(h.t.length > 0 ? h.t.charAt(0).toUpperCase() : '?')
-              .fontSize(24)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(this.pal().COLOR_IMG_FG)
-          }
-          .width(100)
-          .height(62)
-          .borderRadius(10)
-          .backgroundColor(this.pal().COLOR_IMG_BG)
-          .justifyContent(FlexAlign.Center)
-          .margin({ right: 12 })
+          // 无封面图或图片加载失败：显示“标题首字母”占位块，保证卡片版式与本地记录一致
+          this.CoverFallback(h.t)
         }
 
         Column({ space: 4 }) {
@@ -1655,6 +2236,34 @@ struct Index {
         .translate({ y: this.entRise(1) })
         .animation(this.entAnim(1, 1))
       }
+    } else if (this.histView.length === 0) {
+      // 有历史数据但当前搜索/筛选无命中：给出空筛选态与一键清除入口
+      Column({ space: 10 }) {
+        Text('没有找到符合条件的记录')
+          .fontSize(16)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.pal().COLOR_TEXT)
+        Text('换个关键词或放宽筛选条件试试')
+          .fontSize(13)
+          .fontColor(this.pal().COLOR_SUB)
+        Text('清除筛选')
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.pal().COLOR_ACCENT)
+          .padding({ left: 16, right: 16, top: 8, bottom: 8 })
+          .backgroundColor(this.pal().COLOR_BADGE)
+          .borderRadius(15)
+          .margin({ top: 6 })
+          .onClick(() => {
+            this.clearHistFilter();
+          })
+      }
+      .width('100%')
+      .padding({ top: 110, bottom: 110 })
+      .justifyContent(FlexAlign.Center)
+      .opacity(this.entOpacity(1))
+      .translate({ y: this.entRise(1) })
+      .animation(this.entAnim(1, 1))
     } else {
       // List + LazyForEach：只构建可见区域内的行（月份标题行 + 卡片行），
       // 千条历史也不会一次性创建全部卡片；滑到底部由 onReachEnd 追加下一窗口。
@@ -1673,24 +2282,37 @@ struct Index {
             } else {
               this.HistoryCard(row.item as HistItem, row.rank)
             }
+            // 左右留白放在行上而不是 List 上：List 加 padding 会裁掉滚动视口，
+            // 导致内容在悬浮 TabBar 上方就被截断、栏下方空出一块，观感割裂。
           }
+          .width('100%')
+          .padding({ left: 16, right: 16 })
         }, (row: HistRow) => row.key)
         // 还有更多未展示时给出提示；滑到此处触发 onReachEnd 追加下一页
-        if (this.histShown.length < this.histList.length) {
+        if (this.histShown.length < this.histView.length) {
           ListItem() {
-            Text('上滑加载更多 · 已显示 ' + this.histShown.length + ' / ' + this.histList.length)
+            Text('上滑加载更多 · 已显示 ' + this.histShown.length + ' / ' + this.histView.length)
               .fontSize(12)
               .fontColor(this.pal().COLOR_SUB)
               .width('100%')
               .textAlign(TextAlign.Center)
               .padding({ top: 8, bottom: 10 })
           }
+          .width('100%')
+          .padding({ left: 16, right: 16 })
         }
+        // 尾部留白用占位行实现（而不是 List 的 padding）：列表内容可以一直滚到悬浮
+        // TabBar 下方、从玻璃材质后穿过；最后一张卡片仍能滚到栏上方完整露出。
+        ListItem() {
+          Row()
+            .width('100%')
+            .height(this.overlayReserve() - 10)
+        }
+        .width('100%')
       }
       .scrollBar(BarState.Off)
       .width('100%')
       .layoutWeight(1)
-      .padding({ left: 16, right: 16, top: 2, bottom: this.overlayReserve() })
       .onReachEnd(() => {
         this.loadMoreHistory();
       })
@@ -1812,6 +2434,46 @@ struct Index {
       }
     })
     .scale({ x: this.pressScale('SetCal'), y: this.pressScale('SetCal') })
+    .animation({ duration: 160, curve: Curve.FastOutSlowIn })
+  }
+
+  // “每周四更新提醒”开关行：系统周期提醒，每周四 23:00 提醒本周免费已更新（不依赖应用存活）
+  @Builder
+  WeeklyRow() {
+    Row() {
+      Column({ space: 4 }) {
+        Text('每周四更新提醒')
+          .fontSize(16)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.pal().COLOR_TEXT)
+        Text('每周四后台提醒本周免费游戏已更新（同一期只提醒一次）')
+          .fontSize(12)
+          .fontColor(this.pal().COLOR_SUB)
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+
+      Toggle({ type: ToggleType.Switch, isOn: this.weeklyOn })
+        .selectedColor(this.pal().COLOR_ACCENT)
+        .onChange((isOn: boolean) => {
+          this.setWeekly(isOn);
+        })
+    }
+    .width('100%')
+    .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+    .margin({ top: 8 })
+    .backgroundColor(this.pal().COLOR_CARD)
+    .backgroundBlurStyle(BlurStyle.Thin)
+    .border({ width: 1, color: this.pal().COLOR_HAIR })
+    .borderRadius(16)
+    .onTouch((e: TouchEvent) => {
+      if (e.type === TouchType.Down) {
+        this.pressedKey = 'SetWeekly';
+      } else if ((e.type === TouchType.Up || e.type === TouchType.Cancel) && this.pressedKey === 'SetWeekly') {
+        this.pressedKey = '';
+      }
+    })
+    .scale({ x: this.pressScale('SetWeekly'), y: this.pressScale('SetWeekly') })
     .animation({ duration: 160, curve: Curve.FastOutSlowIn })
   }
 
@@ -1945,6 +2607,7 @@ struct Index {
             .fontSize(13)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.pal().COLOR_ACCENT)
+            .accessibilityText('EPIC 账户登录')
         }
         .width('100%')
         .padding({ top: 4, bottom: 4 })
@@ -1972,6 +2635,46 @@ struct Index {
     .alignItems(HorizontalAlign.Start)
   }
 
+  // “隐藏已领取”开关行：开启后游戏页不再展示已入库的免费游戏（判新与统计仍按全量）
+  @Builder
+  HideClaimedRow() {
+    Row() {
+      Column({ space: 4 }) {
+        Text('隐藏已领取')
+          .fontSize(16)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.pal().COLOR_TEXT)
+        Text('游戏页只展示还没领取的免费游戏')
+          .fontSize(12)
+          .fontColor(this.pal().COLOR_SUB)
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+
+      Toggle({ type: ToggleType.Switch, isOn: this.hideClaimed })
+        .selectedColor(this.pal().COLOR_ACCENT)
+        .onChange((isOn: boolean) => {
+          this.setHideClaimed(isOn);
+        })
+    }
+    .width('100%')
+    .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+    .margin({ top: 8 })
+    .backgroundColor(this.pal().COLOR_CARD)
+    .backgroundBlurStyle(BlurStyle.Thin)
+    .border({ width: 1, color: this.pal().COLOR_HAIR })
+    .borderRadius(16)
+    .onTouch((e: TouchEvent) => {
+      if (e.type === TouchType.Down) {
+        this.pressedKey = 'SetHide';
+      } else if ((e.type === TouchType.Up || e.type === TouchType.Cancel) && this.pressedKey === 'SetHide') {
+        this.pressedKey = '';
+      }
+    })
+    .scale({ x: this.pressScale('SetHide'), y: this.pressScale('SetHide') })
+    .animation({ duration: 160, curve: Curve.FastOutSlowIn })
+  }
+
   // 设置页“运行日志”入口行：打开日志查看页，可复制全部日志发给开发者调试
   @Builder
   LogRow() {
@@ -1992,6 +2695,7 @@ struct Index {
         .fontSize(13)
         .fontWeight(FontWeight.Medium)
         .fontColor(this.pal().COLOR_ACCENT)
+        .accessibilityText('查看运行日志')
     }
     .width('100%')
     .padding({ left: 16, right: 16, top: 14, bottom: 14 })
@@ -2011,6 +2715,51 @@ struct Index {
     .animation({ duration: 160, curve: Curve.FastOutSlowIn })
     .onClick(() => {
       this.pushLogs();
+    })
+  }
+
+  // 设置页“关于”行：展示版本号与项目地址；版本号取构建产物 BuildProfile，避免与 app.json5 脱节
+  @Builder
+  AboutRow() {
+    Row() {
+      Column({ space: 4 }) {
+        Text('关于 EPIC 喜加一')
+          .fontSize(16)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.pal().COLOR_TEXT)
+        Text('版本 ' + BuildProfile.VERSION_NAME + '（' + BuildProfile.VERSION_CODE +
+          '）· 开源地址 GitHub / A1Panda / EpicWrist · 仅供学习交流')
+          .fontSize(12)
+          .fontColor(this.pal().COLOR_SUB)
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+
+      Text('源码')
+        .fontSize(13)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.pal().COLOR_ACCENT)
+        .accessibilityText('打开项目源码页面')
+    }
+    .width('100%')
+    .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+    .margin({ top: 8 })
+    .backgroundColor(this.pal().COLOR_CARD)
+    .backgroundBlurStyle(BlurStyle.Thin)
+    .border({ width: 1, color: this.pal().COLOR_HAIR })
+    .borderRadius(16)
+    .onTouch((e: TouchEvent) => {
+      if (e.type === TouchType.Down) {
+        this.pressedKey = 'SetAbout';
+      } else if ((e.type === TouchType.Up || e.type === TouchType.Cancel) && this.pressedKey === 'SetAbout') {
+        this.pressedKey = '';
+      }
+    })
+    .scale({ x: this.pressScale('SetAbout'), y: this.pressScale('SetAbout') })
+    .animation({ duration: 160, curve: Curve.FastOutSlowIn })
+    .accessibilityText('关于，版本 ' + BuildProfile.VERSION_NAME + '，点击打开项目源码')
+    .onClick(() => {
+      this.openBrowser('https://github.com/A1Panda/EpicWrist');
     })
   }
 
@@ -2050,6 +2799,7 @@ struct Index {
     .onClick(() => {
       this.switchTab(index);
     })
+    .accessibilityText('切换到' + label + '页签')
   }
 
   // ================= 背景与沉浸光感说明 =================
@@ -2214,6 +2964,7 @@ struct Index {
           TabContent() {
             Column() {
               this.Header()
+              this.ClaimRetryBar()
               this.Content()
             }
             .width('100%')
@@ -2228,6 +2979,10 @@ struct Index {
           TabContent() {
             Column() {
               this.HistoryHeader()
+              // 有历史数据时才展示搜索/筛选条（空历史不展示无意义的搜索框）
+              if (this.histList.length > 0) {
+                this.HistoryFilter()
+              }
               this.HistoryView()
             }
             .width('100%')
@@ -2296,6 +3051,13 @@ struct Index {
                   .opacity(this.entOpacity(2))
                   .translate({ y: this.entRise(2) })
                   .animation(this.entAnim(2, 7))
+                  Column() {
+                    this.WeeklyRow()
+                  }
+                  .width('100%')
+                  .opacity(this.entOpacity(2))
+                  .translate({ y: this.entRise(2) })
+                  .animation(this.entAnim(2, 8))
 
                   Column() {
                     this.SettingsGroupTitle('领取方式', 24)
@@ -2311,6 +3073,13 @@ struct Index {
                   .opacity(this.entOpacity(2))
                   .translate({ y: this.entRise(2) })
                   .animation(this.entAnim(2, 9))
+                  Column() {
+                    this.HideClaimedRow()
+                  }
+                  .width('100%')
+                  .opacity(this.entOpacity(2))
+                  .translate({ y: this.entRise(2) })
+                  .animation(this.entAnim(2, 10))
 
                   // 智感握持只作用于自动领取模式的悬浮按钮，自动领取开启时才展示该组
                   if (this.claimAuto) {
@@ -2344,6 +3113,21 @@ struct Index {
                   .opacity(this.entOpacity(2))
                   .translate({ y: this.entRise(2) })
                   .animation(this.entAnim(2, 13))
+
+                  Column() {
+                    this.SettingsGroupTitle('关于', 24)
+                  }
+                  .width('100%')
+                  .opacity(this.entOpacity(2))
+                  .translate({ y: this.entRise(2) })
+                  .animation(this.entAnim(2, 14))
+                  Column() {
+                    this.AboutRow()
+                  }
+                  .width('100%')
+                  .opacity(this.entOpacity(2))
+                  .translate({ y: this.entRise(2) })
+                  .animation(this.entAnim(2, 15))
                 }
                 .width('100%')
                 .padding({ left: 16, right: 16, bottom: this.overlayReserve() })
@@ -2394,7 +3178,7 @@ struct Index {
         if (this.curTab === 0 && this.claimAuto && !this.loading && !this.failed &&
           (this.nowList.length > 0 || this.soonList.length > 0)) {
           Stack() {
-            Image($r('app.media.ic_gift'))
+            Image(modeIsDark(this.themeMode, this.sysDark) ? $r('app.media.ic_gift') : $r('app.media.ic_gift_light'))
               .width(30)
               .height(30)
               .objectFit(ImageFit.Contain)
@@ -2427,6 +3211,7 @@ struct Index {
           .onClick(() => {
             this.startAutoClaim();
           })
+          .accessibilityText('开始自动领取免费游戏')
         }
       }
       .width('100%')

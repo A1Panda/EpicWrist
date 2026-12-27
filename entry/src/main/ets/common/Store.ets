@@ -35,7 +35,12 @@ export function getStoreSync(context: common.Context, name: string = FREE_STORE)
   if (cached !== undefined) {
     return cached;
   }
-  const p: preferences.Preferences = preferences.getPreferencesSync(context, { name: name });
-  storeSync.set(name, p);
-  return p;
+  try {
+    const p: preferences.Preferences = preferences.getPreferencesSync(context, { name: name });
+    storeSync.set(name, p);
+    return p;
+  } catch (e) {
+    // 同步打开失败向上抛，由调用方兜底（Theme 读取主题偏好处已 try/catch）
+    throw e as Error;
+  }
 }

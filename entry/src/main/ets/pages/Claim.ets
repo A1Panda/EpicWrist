@@ -7,13 +7,19 @@
 
 import { common } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
+import BuildProfile from 'BuildProfile';
 import {
   CLAIM_HISTORY_URL,
   CLAIM_LOGIN_URL,
   CLAIM_STORE_URL,
   ClaimTask,
+  NOTICE_DONE_ID,
   markClaimed,
-  saveOwned
+  readOwned,
+  saveOwned,
+  addFailedTask,
+  removeFailedTask,
+  publishTextNotice
 } from '../common/EpicFree';
 import { appendLog } from '../common/Log';
 import { THEME_FOLLOW, AppPal, appPal } from '../common/Theme';
@@ -24,6 +30,48 @@ interface SyncScrape {
   more: boolean;
   note?: string;
   probe?: string;
+}
+
+// 内置 WebView 域名白名单：只允许 https 的 EPIC 域（含登录/下单 iframe）及登录常用的人机验证、第三方账号域，
+// 防止页面被重定向/嵌入到未知站点；其余请求一律拦截。
+const WEB_ALLOW_HOSTS: string[] = [
+  'epicgames.com',
+  'epicgames.dev',
+  'epicgames.net',
+  'hcaptcha.com',
+  'recaptcha.net',
+  'gstatic.com',
+  'google.com',
+  'googleapis.com',
+  'apple.com',
+  'icloud.com',
+  'facebook.com',
+  'fbcdn.net',
+  'steamcommunity.com',
+  'steampowered.com'
+];
+
+// 本地内部地址（about:blank / data: / blob:）或 https 白名单域名才放行
+function isAllowedWebUrl(url: string): boolean {
+  const lower: string = url.toLowerCase();
+  if (lower.startsWith('about:') || lower.startsWith('data:') || lower.startsWith('blob:')) {
+    return true;
+  }
+  if (!lower.startsWith('https://')) {
+    return false;
+  }
+  const rest: string = lower.substring(8);
+  const slash: number = rest.indexOf('/');
+  const hostPort: string = slash >= 0 ? rest.substring(0, slash) : rest;
+  const colon: number = hostPort.indexOf(':');
+  const host: string = colon >= 0 ? hostPort.substring(0, colon) : hostPort;
+  for (let i = 0; i < WEB_ALLOW_HOSTS.length; i++) {
+    const h: string = WEB_ALLOW_HOSTS[i];
+    if (host === h || host.endsWith('.' + h)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 @Entry
@@ -57,6 +105,7 @@ struct Claim {
   private timers: number[] = [];
   private stopped: boolean = false;      // 页面离开后停止一切流程
   private lastUrl: string = '';
+  private syncTitles: string[] = [];     // 同步“已拥有”过程中已抓到的标题（中途退出也要保存）
 
   // 深浅色当前有效取色板：由外观模式 + 系统真实明暗共同决定
   private pal(): AppPal {
@@ -112,6 +161,10 @@ struct Claim {
 
   aboutToDisappear(): void {
     this.stopped = true;
+    // 系统返回手势等不经过底部按钮的退出路径：把同步已抓到的数据兜底保存一次
+    if (this.mode === 'sync' && this.syncTitles.length > 0) {
+      this.saveSyncPartial();
+    }
     if (this.navResolve) {
       const r = this.navResolve;
       this.navResolve = null;
@@ -334,9 +387,31 @@ struct Claim {
       done = done + '（含已在库自动跳过 ' + this.skipOwned + ' 款）';
     }
     if (this.failTitles.length > 0) {
-      done = done + '，未成功 ' + this.failTitles.length + ' 款（可在库中手动补领）';
+      done = done + '，未成功 ' + this.failTitles.length + ' 款（已存入待补领，可一键重试）';
     }
     this.curInfo = done;
+    this.notifyClaimDone();
+  }
+
+  // 本轮全部成功时发一条完成通知（系统通知未开启时静默跳过）；有失败则不发，留给首页“待补领”
+  private notifyClaimDone(): void {
+    if (this.failTitles.length > 0 || this.okTitles.length === 0) {
+      return;
+    }
+    publishTextNotice(NOTICE_DONE_ID, 'EPIC 自动领取完成',
+      '已成功领取 ' + this.okTitles.length + ' 款：' + this.okTitles.join('、'),
+      '打开 EPIC喜加一 查看').catch(() => {
+    });
+  }
+
+  // 按标题找回任务项（失败时把完整领取地址一并存入“待补领”）
+  private taskByTitle(title: string): ClaimTask | null {
+    for (let i = 0; i < this.tasks.length; i++) {
+      if (this.tasks[i].t === title) {
+        return this.tasks[i];
+      }
+    }
+    return null;
   }
 
   // 追加一条判定轨迹日志（最多保留 40 条，滚动丢弃最早的）
@@ -359,12 +434,16 @@ struct Claim {
       arr.push(title);
     }
     this.okTitles = arr;
+    const ctx = this.getUIContext().getHostContext() as common.Context;
     const one: string[] = [title];
-    markClaimed(this.getUIContext().getHostContext() as common.Context, one).catch(() => {
+    markClaimed(ctx, one).catch(() => {
+    });
+    // 成功即移出“待补领”
+    removeFailedTask(ctx, title).catch(() => {
     });
   }
 
-  // 记失败一款，并抓取当前页面的按钮文字快照，供界面提示“是否其实已在库中”
+  // 记失败一款：抓取当前页面的按钮文字快照，并把任务存入“待补领”供首页一键重试
   private async failPush(title: string): Promise<void> {
     const d: string = await this.inject(this.jsDiag());
     this.diagText = d.length > 0 ? d : '';
@@ -373,6 +452,11 @@ struct Claim {
       arr.push(title);
     }
     this.failTitles = arr;
+    const task: ClaimTask | null = this.taskByTitle(title);
+    if (task !== null) {
+      addFailedTask(this.getUIContext().getHostContext() as common.Context, task).catch(() => {
+      });
+    }
   }
 
   // 生成“强制重新请求”的地址：给当前 URL 附加一次性时间戳参数。
@@ -480,8 +564,12 @@ struct Claim {
   }
 
   // 离开页面（停止所有流程后返回）
-  private leave(): void {
+  // 同步“已拥有”中途停止时：先把已经获取到的数据保存下来再返回，避免白跑一轮
+  private async leave(): Promise<void> {
     this.stopped = true;
+    if (this.mode === 'sync' && this.syncTitles.length > 0) {
+      await this.saveSyncPartial();
+    }
     if (this.navResolve) {
       const r = this.navResolve;
       this.navResolve = null;
@@ -778,7 +866,8 @@ struct Claim {
 
   // ================= 同步“已拥有”主流程 =================
   // 打开账号「交易 → 购买」页，注入脚本抓取记录条目标题。
-  // 该页是分页列表（底部“显示更多/Show More”），逐轮点开并把标题累积去重，最后整体落盘。
+  // 该页是分页列表（底部“显示更多/Show More”），逐轮点开并把标题累积去重；
+  // 每轮抓到新条目就增量落盘（与已存档并集），中途停止/返回不丢已获取的数据，整轮完成后全量覆盖。
   // 说明：页面是按语言本地化渲染的表格，脚本按「状态词 … 价格/Price」的可见文本抽游戏名；
   // 标题的一致性由 CLAIM_HISTORY_URL 的 lang=en-US 保证（与应用内 en-US 标题对齐）。
   private async runSync(): Promise<void> {
@@ -803,7 +892,8 @@ struct Claim {
       return;
     }
 
-    const all: string[] = [];
+    // 本次同步的累积结果放到实例字段：中途“停止并返回”/系统返回时也能拿到并落盘
+    this.syncTitles = [];
     let rounds: number = 0;
     let stable: number = 0;
     let lastCount: number = -1;
@@ -835,30 +925,37 @@ struct Claim {
       if (probe.length > 0) {
         this.syncProbe = probe;
       }
+      let addedNow: boolean = false;
       for (let i = 0; i < titles.length; i++) {
         const t: string = titles[i];
-        if (t.length > 0 && all.indexOf(t) < 0) {
-          all.push(t);
+        if (t.length > 0 && this.syncTitles.indexOf(t) < 0) {
+          this.syncTitles.push(t);
+          addedNow = true;
         }
       }
-      this.syncCount = all.length;
-      this.syncPreview = all.slice(0, 5).join(' / ');
-      if (all.length === 0) {
+      // 每轮抓到新条目就增量落盘（与已存档并集）：用户中途点“停止并返回”或按系统返回时，
+      // 已读取到的记录不会丢，不用等整轮同步跑完
+      if (addedNow) {
+        await this.saveSyncPartial();
+      }
+      this.syncCount = this.syncTitles.length;
+      this.syncPreview = this.syncTitles.slice(0, 5).join(' / ');
+      if (this.syncTitles.length === 0) {
         // 一条都没读到：多半是列表还在渲染（或未登录），继续等下一轮
         this.curInfo = '正在读取账号购买记录…（第 ' + rounds + ' 次尝试）';
         await this.sleep(1500);
         continue;
       }
       if (hasMore) {
-        this.curInfo = '已读取 ' + all.length + ' 条记录，继续加载…';
+        this.curInfo = '已读取 ' + this.syncTitles.length + ' 条记录，继续加载…';
         stable = 0;
-        lastCount = all.length;
+        lastCount = this.syncTitles.length;
         await this.sleep(1600);
         continue;
       }
-      this.curInfo = '已读取 ' + all.length + ' 条记录';
+      this.curInfo = '已读取 ' + this.syncTitles.length + ' 条记录';
       // 数量连续三轮不变才判定到底：滚动触发懒加载有网络延迟，等太短会“还没加载出来就收尾”
-      if (all.length === lastCount) {
+      if (this.syncTitles.length === lastCount) {
         stable++;
         if (stable >= 3) {
           break;
@@ -866,14 +963,16 @@ struct Claim {
       } else {
         stable = 0;
       }
-      lastCount = all.length;
+      lastCount = this.syncTitles.length;
       await this.sleep(2000);
     }
 
     if (this.stopped) {
+      // 已停止（离开页面）：把已抓到的数据兜底保存一次（每轮通常已增量保存过，这里幂等）
+      await this.saveSyncPartial();
       return;
     }
-    if (all.length === 0) {
+    if (this.syncTitles.length === 0) {
       this.busy = false;
       this.curInfo = '未读取到购买记录：可先在下方网页登录账号后点“重新同步”；若已登录，请把下方“页面诊断”反馈给开发者';
       appendLog(this.getUIContext().getHostContext() as common.Context, '同步已拥有',
@@ -882,14 +981,44 @@ struct Claim {
       return;
     }
     try {
-      await saveOwned(this.getUIContext().getHostContext() as common.Context, all);
+      // 完整同步成功：用全量结果覆盖写入（清掉已不在账号里的旧条目）
+      await saveOwned(this.getUIContext().getHostContext() as common.Context, this.syncTitles);
       appendLog(this.getUIContext().getHostContext() as common.Context, '同步已拥有',
-        '读取到 ' + all.length + ' 条记录；页面诊断：' + this.syncNote + '；结构取样：' + this.syncProbe).catch(() => {
+        '读取到 ' + this.syncTitles.length + ' 条记录；页面诊断：' + this.syncNote +
+          '；结构取样：' + this.syncProbe).catch(() => {
       });
     } catch (e) {
     }
     this.busy = false;
-    this.curInfo = '同步完成：已记录 ' + all.length + ' 条购买/领取记录，返回历史页即可看到“已领取”标记';
+    this.curInfo = '同步完成：已记录 ' + this.syncTitles.length + ' 条购买/领取记录，返回历史页即可看到“已领取”标记';
+  }
+
+  // 同步“已拥有”过程中增量保存：把已抓到的标题与本地存档做并集写回。
+  // 采用并集而非覆盖，避免“只抓到一部分就退出”把之前完整同步的名单冲掉；
+  // 整轮同步完整结束时再由 runSync 用全量结果覆盖写入。
+  private async saveSyncPartial(): Promise<void> {
+    const titles: string[] = this.syncTitles;
+    if (titles.length === 0) {
+      return;
+    }
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.Context;
+      const prev: string[] = await readOwned(ctx);
+      let changed: boolean = false;
+      const merged: string[] = prev.slice(0);
+      for (let i = 0; i < titles.length; i++) {
+        const t: string = titles[i];
+        if (t.length > 0 && merged.indexOf(t) < 0) {
+          merged.push(t);
+          changed = true;
+        }
+      }
+      if (changed) {
+        await saveOwned(ctx, merged);
+      }
+    } catch (e) {
+      // 存档失败不阻断同步流程
+    }
   }
 
   // 抓取账号「交易 → 购买」页的记录条目标题，并尝试点开底部“显示更多”继续加载。
@@ -1309,7 +1438,8 @@ struct Claim {
             .maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .width('100%')
-          if (this.mode === 'sync' && !this.busy) {
+          // 同步诊断信息（页面文本取样/结构取样）只在调试构建展示，发布版界面保持干净
+          if (this.mode === 'sync' && !this.busy && BuildProfile.DEBUG) {
             if (this.syncPreview.length > 0) {
               Text('抓到条目（前 5 个）：' + this.syncPreview)
                 .fontSize(10)
@@ -1345,9 +1475,15 @@ struct Claim {
       Web({ src: this.urlInit, controller: this.controller })
         .javaScriptAccess(true)
         .domStorageAccess(true)
-        .fileAccess(true)
+        // 领取/登录只需要网页本身，关闭本地文件访问能力，缩小攻击面
+        .fileAccess(false)
         .imageAccess(true)
         .zoomAccess(false)
+        // 域名白名单：只放行 https 的 EPIC 及登录依赖域，其余跳转/嵌入直接拦截
+        .onLoadIntercept((event) => {
+          const url: string = event.data.getRequestUrl();
+          return !isAllowedWebUrl(url);
+        })
         .onPageEnd(() => {
           this.webEvent();
         })

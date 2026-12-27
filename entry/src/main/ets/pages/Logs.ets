@@ -71,6 +71,14 @@ struct Logs {
     return appPal(this.themeMode, this.sysDark);
   }
 
+  // 统一轻提示：try/catch 收口（系统接口极端场景会同步抛错）
+  private toast(message: string): void {
+    try {
+      this.getUIContext().getPromptAction().showToast({ message: message });
+    } catch (e) {
+    }
+  }
+
   aboutToAppear(): void {
     this.load();
   }
@@ -92,14 +100,14 @@ struct Logs {
       text = text + formatLog(this.list[i]) + '\n';
     }
     if (text.length === 0) {
-      this.getUIContext().getPromptAction().showToast({ message: '暂无日志' });
+      this.toast('暂无日志');
       return;
     }
     const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
     pasteboard.getSystemPasteboard().setData(data).then(() => {
-      this.getUIContext().getPromptAction().showToast({ message: '已复制 ' + this.list.length + ' 条日志' });
+      this.toast('已复制 ' + this.list.length + ' 条日志');
     }).catch(() => {
-      this.getUIContext().getPromptAction().showToast({ message: '复制失败' });
+      this.toast('复制失败');
     });
   }
 
@@ -107,7 +115,7 @@ struct Logs {
     clearLogs(this.getUIContext().getHostContext() as common.Context).then(() => {
       this.list = [];
       this.ds.setData([]);
-      this.getUIContext().getPromptAction().showToast({ message: '日志已清空' });
+      this.toast('日志已清空');
     }).catch(() => {
     });
   }
@@ -119,7 +127,8 @@ struct Logs {
         Text('‹ 返回')
           .fontSize(16)
           .fontColor(this.pal().COLOR_ACCENT)
-          .padding({ left: 16, right: 16, top: 10, bottom: 10 })
+          .padding({ left: 16, right: 16, top: 12, bottom: 12 })
+          .accessibilityText('返回')
           .onClick(() => {
             this.getUIContext().getRouter().back();
           })
@@ -136,7 +145,8 @@ struct Logs {
         Text('复制')
           .fontSize(14)
           .fontColor(this.pal().COLOR_ACCENT)
-          .padding({ left: 8, right: 8, top: 10, bottom: 10 })
+          .padding({ left: 10, right: 10, top: 12, bottom: 12 })
+          .accessibilityText('复制全部日志')
           .onClick(() => {
             this.copyAll();
           })
@@ -144,7 +154,8 @@ struct Logs {
         Text('清空')
           .fontSize(14)
           .fontColor(this.pal().COLOR_WARN)
-          .padding({ left: 8, right: 16, top: 10, bottom: 10 })
+          .padding({ left: 10, right: 16, top: 12, bottom: 12 })
+          .accessibilityText('清空全部日志')
           .onClick(() => {
             this.clearAll();
           })

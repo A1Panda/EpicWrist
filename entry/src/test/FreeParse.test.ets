@@ -3,7 +3,23 @@
 // 领取页 slug 回退链、封面优先级、诊断计数与畸形响应。
 
 import { describe, it, expect } from '@ohos/hypium';
-import { parseFree, parseDiagText, FreeLists, GameItem } from '../main/ets/common/FreeParse';
+import {
+  parseFree,
+  parseDiagText,
+  FreeLists,
+  GameItem,
+  fmtDuration,
+  fmtUsd,
+  normTitle,
+  histMatch,
+  endingKeys,
+  endingSoonTitles,
+  endingKeyOf,
+  weeklyEditionKey,
+  HIST_FILTER_ALL,
+  HIST_FILTER_CLAIMED,
+  HIST_FILTER_UNCLAIMED
+} from '../main/ets/common/FreeParse';
 
 // ---- 与接口返回结构一致的测试夹具类型 ----
 interface TDiscount {
@@ -43,6 +59,16 @@ interface TCategory {
   path: string;
 }
 
+interface TTotalPrice {
+  originalPrice?: number;
+  discountPrice?: number;
+  currencyCode?: string;
+}
+
+interface TPrice {
+  totalPrice?: TTotalPrice;
+}
+
 interface TEl {
   title?: string;
   offerType?: string;
@@ -52,6 +78,7 @@ interface TEl {
   categories?: TCategory[];
   productSlug?: string | null;
   urlSlug?: string;
+  price?: TPrice;
 }
 
 interface TStore {
@@ -339,6 +366,101 @@ export default function freeParseTest() {
       expect(parseFree('{"data":{}}') === null).assertTrue();
       expect(parseFree('{"data":{"Catalog":{}}}') === null).assertTrue();
       expect(parseFree('{"data":{"Catalog":{"searchStore":{"elements":[]}}}}') === null).assertFalse();
+    });
+
+    it('captures_original_price', 0, () => {
+      const now: number = Date.now();
+      const priced: TEl = gameNow(now, 'Priced Game');
+      priced.price = { totalPrice: { originalPrice: 1999, discountPrice: 0, currencyCode: 'USD' } };
+      const noPrice: TEl = gameNow(now, 'No Price');
+      const zeroPrice: TEl = gameNow(now, 'Zero Price');
+      zeroPrice.price = { totalPrice: { originalPrice: 0 } };
+      const l: FreeLists = parseFree(payload([priced, noPrice, zeroPrice])) as FreeLists;
+      const byTitle: Map<string, GameItem> = new Map<string, GameItem>();
+      for (const it of l.nowArr) {
+        byTitle.set(it.title, it);
+      }
+      expect((byTitle.get('Priced Game') as GameItem).originalPrice).assertEqual(1999);
+      expect((byTitle.get('No Price') as GameItem).originalPrice === undefined).assertTrue();
+      expect((byTitle.get('Zero Price') as GameItem).originalPrice === undefined).assertTrue();
+    });
+
+    it('formats_duration_and_usd', 0, () => {
+      expect(fmtDuration(0)).assertEqual('');
+      expect(fmtDuration(-1000)).assertEqual('');
+      expect(fmtDuration(30000)).assertEqual('不到1分钟');
+      expect(fmtDuration(15 * 60000)).assertEqual('15分钟');
+      expect(fmtDuration(2 * 3600000)).assertEqual('2小时');
+      expect(fmtDuration(2 * 3600000 + 20 * 60000)).assertEqual('2小时20分');
+      expect(fmtDuration(2 * DAY)).assertEqual('2天');
+      expect(fmtDuration(2 * DAY + 3 * 3600000)).assertEqual('2天3小时');
+      expect(fmtUsd(0)).assertEqual('');
+      expect(fmtUsd(-5)).assertEqual('');
+      expect(fmtUsd(100)).assertEqual('$1.00');
+      expect(fmtUsd(1999)).assertEqual('$19.99');
+      expect(fmtUsd(12345)).assertEqual('$123.45');
+    });
+
+    it('normalizes_titles', 0, () => {
+      expect(normTitle('Down in Bermuda（逃出百慕大）')).assertEqual('downinbermuda');
+      expect(normTitle('Down in Bermuda')).assertEqual('downinbermuda');
+      expect(normTitle('The Hunter: Call of the Wild™')).assertEqual('thehuntercallofthewild');
+      expect(normTitle('  《Foretales》 ')).assertEqual('foretales');
+      expect(normTitle('')).assertEqual('');
+    });
+
+    it('filters_history_items', 0, () => {
+      const t: string = 'Grand Theft Auto V';
+      const start: number = new Date(2024, 4, 16).getTime();
+      // 关键词忽略大小写
+      expect(histMatch(t, start, false, 'theft', HIST_FILTER_ALL, 0)).assertTrue();
+      expect(histMatch(t, start, false, 'THEFT', HIST_FILTER_ALL, 0)).assertTrue();
+      expect(histMatch(t, start, false, 'minecraft', HIST_FILTER_ALL, 0)).assertFalse();
+      // 状态筛选
+      expect(histMatch(t, start, true, '', HIST_FILTER_CLAIMED, 0)).assertTrue();
+      expect(histMatch(t, start, false, '', HIST_FILTER_CLAIMED, 0)).assertFalse();
+      expect(histMatch(t, start, false, '', HIST_FILTER_UNCLAIMED, 0)).assertTrue();
+      expect(histMatch(t, start, true, '', HIST_FILTER_UNCLAIMED, 0)).assertFalse();
+      // 年份筛选
+      expect(histMatch(t, start, false, '', HIST_FILTER_ALL, 2024)).assertTrue();
+      expect(histMatch(t, start, false, '', HIST_FILTER_ALL, 2025)).assertFalse();
+      expect(histMatch(t, start, false, '', HIST_FILTER_ALL, 0)).assertTrue();
+      // 组合条件
+      expect(histMatch(t, start, false, 'auto', HIST_FILTER_CLAIMED, 2024)).assertFalse();
+      expect(histMatch(t, start, true, 'auto', HIST_FILTER_CLAIMED, 2024)).assertTrue();
+    });
+
+    it('finds_ending_soon_unclaimed', 0, () => {
+      const now: number = Date.now();
+      const mk = (title: string, endMs: number): GameItem => {
+        const it: GameItem = { title: title, sub: '', img: '', claim: 'https://x', startMs: now - DAY, endMs: endMs };
+        return it;
+      };
+      const arr: GameItem[] = [
+        mk('Ends In 12h', now + 12 * HOUR),
+        mk('Ends In 30h', now + 30 * HOUR),
+        mk('Already Claimed', now + 10 * HOUR),
+        mk('Ended', now - HOUR)
+      ];
+      const owned: Set<string> = new Set<string>();
+      owned.add(normTitle('already claimed!'));
+      const keys: string[] = endingKeys(arr, now);
+      expect(keys.length).assertEqual(2);
+      const first: string[] = endingSoonTitles(arr, owned, [], now);
+      expect(first.length).assertEqual(1);
+      expect(first[0]).assertEqual('Ends In 12h');
+      // 已提醒过的本期不再提醒
+      const done: string[] = [endingKeyOf('Ends In 12h', now + 12 * HOUR)];
+      expect(endingSoonTitles(arr, owned, done, now).length).assertEqual(0);
+    });
+
+    it('groups_weekly_edition_by_thursday', 0, () => {
+      // 2026-12-31 为周四；周日/周一/周三都归属同一个周四期次
+      expect(weeklyEditionKey(new Date(2026, 11, 31, 12, 0).getTime())).assertEqual('2026-12-31');
+      expect(weeklyEditionKey(new Date(2026, 11, 27, 23, 30).getTime())).assertEqual('2026-12-24');
+      expect(weeklyEditionKey(new Date(2026, 11, 28, 8, 0).getTime())).assertEqual('2026-12-24');
+      expect(weeklyEditionKey(new Date(2026, 11, 30, 8, 0).getTime())).assertEqual('2026-12-24');
+      expect(weeklyEditionKey(new Date(2027, 0, 1, 0, 30).getTime())).assertEqual('2026-12-31');
     });
   });
 }

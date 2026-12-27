@@ -5,20 +5,52 @@
 import { notificationManager } from '@kit.NotificationKit';
 import { common } from '@kit.AbilityKit';
 import { calendarManager } from '@kit.CalendarKit';
+import { reminderAgentManager } from '@kit.BackgroundTasksKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import {
   GameItem,
   FreeLists,
   MAX_NOW,
   MAX_SOON,
   parseFree,
-  parseDiagText
+  parseDiagText,
+  fmtDuration,
+  fmtUsd,
+  normTitle,
+  histMatch,
+  endingKeys,
+  endingSoonTitles,
+  endingKeyOf,
+  weeklyEditionKey,
+  HIST_FILTER_ALL,
+  HIST_FILTER_CLAIMED,
+  HIST_FILTER_UNCLAIMED
 } from './FreeParse';
 import { FREE_STORE, getStore } from './Store';
 import { httpGetText } from './Http';
 
 // 纯解析逻辑与数据模型已抽到 FreeParse.ets（不依赖 @kit，便于本地单元测试），
 // 这里统一再导出，页面/后台任务/历史模块继续从本模块引用。
-export { GameItem, FreeLists, MAX_NOW, MAX_SOON, parseFree, parseDiagText, FREE_STORE };
+export {
+  GameItem,
+  FreeLists,
+  MAX_NOW,
+  MAX_SOON,
+  parseFree,
+  parseDiagText,
+  FREE_STORE,
+  fmtDuration,
+  fmtUsd,
+  normTitle,
+  histMatch,
+  endingKeys,
+  endingSoonTitles,
+  endingKeyOf,
+  weeklyEditionKey,
+  HIST_FILTER_ALL,
+  HIST_FILTER_CLAIMED,
+  HIST_FILTER_UNCLAIMED
+};
 
 // ================= 常量 =================
 
@@ -43,6 +75,12 @@ export const CAL_KEY: string = 'calOn';             // “自动把即将免费�
 export const CAL_DONE_KEY: string = 'calDone';      // 已写入系统日历的 “日程标题|开领时刻” 数组（去重用）
 export const LAST_LISTS_KEY: string = 'lastFreeLists'; // 最近一次成功拉到的列表（弱网时兜底秒开）
 export const LAST_MOBILE_KEY: string = 'lastMobileFree'; // 最近一次成功拉到的手机免费游戏（手机接口偶发失败时兜底）
+export const FAILED_CLAIM_KEY: string = 'failedClaimTasks'; // 自动领取未成功的任务（供首页“待补领”一键重试）
+export const HIDE_CLAIMED_KEY: string = 'hideClaimed';      // 游戏页隐藏已领取开关
+export const WEEKLY_ON_KEY: string = 'weeklyRemindOn';      // 每周四更新提醒开关
+export const WEEKLY_ID_KEY: string = 'weeklyRemindId';      // 旧版系统提醒 ID（仅用于清理历史残留）
+export const WEEKLY_DONE_KEY: string = 'weeklyDoneEdition'; // 每周更新提醒已提醒过的期次键（周四日期）
+export const ENDING_NOTIFIED_KEY: string = 'endingNotified'; // 已提醒过的“24h 内结束免费”去重键数组
 
 // EPIC 登录/领取页地址（自动领取=内置网页模拟用户点“获取”，需保持 EPIC 登录态）
 export const CLAIM_LOGIN_URL: string = 'https://www.epicgames.com/id/login';
@@ -64,6 +102,9 @@ export const PLATFORM_MOBILE: string = 'mobile';
 
 // 通知 ID 与 WorkScheduler 任务 ID（同应用内不与其他任务冲突即可）
 export const NOTICE_ID: number = 1001;
+export const NOTICE_DONE_ID: number = 1002;   // 自动领取全部完成通知
+export const NOTICE_ENDING_ID: number = 1003; // 免费即将结束（24h 内）提醒
+export const NOTICE_WEEKLY_ID: number = 1004; // 每周四更新周期提醒的通知 ID
 export const WORK_ID: number = 201;
 // 后台检测 Extension 注册名（必须与 module.json5 extensionAbilities 里的 name 一致）
 export const WORK_ABILITY: string = 'EpicCheckWorkAbility';
@@ -353,6 +394,221 @@ export async function saveOwned(context: common.Context, titles: string[]): Prom
   }
 }
 
+// ================= 待补领任务（自动领取失败持久化） =================
+
+// 读取“自动领取未成功”的任务列表；异常返回空数组
+export async function readFailedTasks(context: common.Context): Promise<ClaimTask[]> {
+  try {
+    const p = await getStore(context);
+    const raw = p.getSync(FAILED_CLAIM_KEY, '[]') as string;
+    const arr = JSON.parse(raw) as ClaimTask[];
+    return arr instanceof Array ? arr : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+// 记录一条失败任务（同标题去重并刷新领取地址；重试成功后在 Claim 页移除）
+export async function addFailedTask(context: common.Context, task: ClaimTask): Promise<void> {
+  try {
+    const cur: ClaimTask[] = await readFailedTasks(context);
+    let exists: boolean = false;
+    for (let i = 0; i < cur.length; i++) {
+      if (cur[i].t === task.t) {
+        cur[i].url = task.url;
+        exists = true;
+        break;
+      }
+    }
+    if (!exists) {
+      const one: ClaimTask = { t: task.t, url: task.url };
+      cur.push(one);
+    }
+    const p = await getStore(context);
+    p.putSync(FAILED_CLAIM_KEY, JSON.stringify(cur));
+    await p.flush();
+  } catch (e) {
+    // 存档失败不阻断领取流程
+  }
+}
+
+// 移除已成功（或已在库）的补领任务
+export async function removeFailedTask(context: common.Context, title: string): Promise<void> {
+  try {
+    const cur: ClaimTask[] = await readFailedTasks(context);
+    const next: ClaimTask[] = [];
+    for (let i = 0; i < cur.length; i++) {
+      if (cur[i].t !== title) {
+        next.push(cur[i]);
+      }
+    }
+    if (next.length === cur.length) {
+      return;
+    }
+    const p = await getStore(context);
+    p.putSync(FAILED_CLAIM_KEY, JSON.stringify(next));
+    await p.flush();
+  } catch (e) {
+    // 存档失败不阻断领取流程
+  }
+}
+
+// ================= “隐藏已领取”开关 =================
+
+// 读取“游戏页隐藏已领取”开关偏好
+export async function readHideClaimed(context: common.Context): Promise<boolean> {
+  try {
+    const p = await getStore(context);
+    return p.getSync(HIDE_CLAIMED_KEY, false) === true;
+  } catch (e) {
+    return false;
+  }
+}
+
+// 写入“游戏页隐藏已领取”开关偏好
+export async function saveHideClaimed(context: common.Context, on: boolean): Promise<void> {
+  try {
+    const p = await getStore(context);
+    p.putSync(HIDE_CLAIMED_KEY, on);
+    await p.flush();
+  } catch (e) {
+  }
+}
+
+// ================= 每周四更新提醒（系统周期提醒） =================
+// 用 reminderAgentManager 的 ALARM 型提醒：每周四 23:00 触发一次，不依赖应用存活与联网。
+// 需要模块声明 ohos.permission.PUBLISH_AGENT_REMINDER（system_grant 普通权限，安装即授予）。
+
+// 读取“每周四更新提醒”开关偏好
+export async function readWeeklyOn(context: common.Context): Promise<boolean> {
+  try {
+    const p = await getStore(context);
+    return p.getSync(WEEKLY_ON_KEY, false) === true;
+  } catch (e) {
+    return false;
+  }
+}
+
+// 清理本应用已发布的全部提醒（含旧版本切换时遗留、未登记 ID 的孤儿提醒），释放系统提醒配额
+async function clearAllReminders(): Promise<void> {
+  try {
+    await reminderAgentManager.cancelAllReminders();
+  } catch (e) {
+    // 清理失败不阻断后续发布
+  }
+}
+
+// 开启“每周四更新提醒”：不再依赖系统提醒代理（其配额常报 1700002 且受通知槽限制），
+// 改为持久化开关 + 复用已有后台周期任务（EpicCheckWorkAbility）在每期（周四）首次触发时发通知。
+// 同时顺手清理旧版本可能遗留的系统提醒；成功返回空串。
+export async function enableWeeklyRemind(context: common.Context): Promise<string> {
+  try {
+    await clearAllReminders();
+    const p = await getStore(context);
+    p.putSync(WEEKLY_ON_KEY, true);
+    p.putSync(WEEKLY_ID_KEY, 0);
+    await p.flush();
+    return '';
+  } catch (e) {
+    const err = e as BusinessError;
+    const msg: string = err !== undefined && err !== null && err.message ? err.message : '';
+    return msg.length > 0 ? msg : '保存每周提醒开关失败';
+  }
+}
+
+// 关闭“每周四更新提醒”：清开关并尽力取消旧版本遗留的系统提醒
+export async function disableWeeklyRemind(context: common.Context): Promise<void> {
+  try {
+    const p = await getStore(context);
+    const id = p.getSync(WEEKLY_ID_KEY, 0) as number;
+    if (typeof id === 'number' && id > 0) {
+      try {
+        await reminderAgentManager.cancelReminder(id);
+      } catch (e) {
+      }
+    }
+    await clearAllReminders();
+    p.putSync(WEEKLY_ON_KEY, false);
+    p.putSync(WEEKLY_ID_KEY, 0);
+    await p.flush();
+  } catch (e) {
+  }
+}
+
+// 读取“每周更新提醒”已提醒过的期次键（周四日期）；没提醒过返回空串
+export async function readWeeklyDoneKey(context: common.Context): Promise<string> {
+  try {
+    const p = await getStore(context);
+    const v = p.getSync(WEEKLY_DONE_KEY, '') as string;
+    return typeof v === 'string' ? v : '';
+  } catch (e) {
+    return '';
+  }
+}
+
+// 写入“每周更新提醒”已提醒过的期次键
+export async function saveWeeklyDoneKey(context: common.Context, key: string): Promise<void> {
+  try {
+    const p = await getStore(context);
+    p.putSync(WEEKLY_DONE_KEY, key);
+    await p.flush();
+  } catch (e) {
+  }
+}
+
+// ================= 通用系统通知（领取完成 / 临期提醒） =================
+
+// 发布一条纯文本通知：系统通知未开启时静默跳过（返回 false）；
+// 供自动领取完成、免费即将结束等场景复用（后台任务调用无需授权弹窗）。
+export async function publishTextNotice(id: number, title: string, text: string,
+  additionalText: string): Promise<boolean> {
+  try {
+    const enabled: boolean = await notificationManager.isNotificationEnabled();
+    if (!enabled) {
+      return false;
+    }
+    const req: notificationManager.NotificationRequest = {
+      id: id,
+      content: {
+        notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
+        normal: {
+          title: title,
+          text: text,
+          additionalText: additionalText
+        }
+      }
+    };
+    await notificationManager.publish(req);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+// ================= 临期提醒去重键存档 =================
+
+// 读取已提醒过的“24h 内结束免费”去重键数组
+export async function readEndingKeys(context: common.Context): Promise<string[]> {
+  try {
+    const p = await getStore(context);
+    const raw = p.getSync(ENDING_NOTIFIED_KEY, '[]') as string;
+    const arr = JSON.parse(raw) as string[];
+    return arr instanceof Array ? arr : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+// 覆盖写入临期提醒去重键数组
+export async function saveEndingKeys(context: common.Context, keys: string[]): Promise<void> {
+  try {
+    const p = await getStore(context);
+    p.putSync(ENDING_NOTIFIED_KEY, JSON.stringify(keys));
+    await p.flush();
+  } catch (e) {
+  }
+}
+
 // ================= 判新与合并 =================
 
 // 本次“现在免费”里、尚未见过的标题（最多取前 5 个）
@@ -392,25 +648,30 @@ export function mergeSeen(seen: string[], nowArr: GameItem[]): string[] {
 // requestPermission=false（后台任务调用）：未开启则静默跳过，避免后台弹窗。
 export async function publishFreeNotice(titles: string[], requestPermission: boolean,
   abilityCtx?: common.UIAbilityContext): Promise<void> {
-  const enabled: boolean = await notificationManager.isNotificationEnabled();
-  if (!enabled) {
-    if (!requestPermission || abilityCtx === undefined) {
-      return;
-    }
-    await notificationManager.requestEnableNotification(abilityCtx);
-  }
-  const req: notificationManager.NotificationRequest = {
-    id: NOTICE_ID,
-    content: {
-      notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
-      normal: {
-        title: 'EPIC 有新免费游戏啦',
-        text: '本周新增免费：' + titles.join('、') + '，快去领取',
-        additionalText: '打开应用可一键跳转领取'
+  try {
+    const enabled: boolean = await notificationManager.isNotificationEnabled();
+    if (!enabled) {
+      if (!requestPermission || abilityCtx === undefined) {
+        return;
       }
+      await notificationManager.requestEnableNotification(abilityCtx);
     }
-  };
-  await notificationManager.publish(req);
+    const req: notificationManager.NotificationRequest = {
+      id: NOTICE_ID,
+      content: {
+        notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
+        normal: {
+          title: 'EPIC 有新免费游戏啦',
+          text: '本周新增免费：' + titles.join('、') + '，快去领取',
+          additionalText: '打开应用可一键跳转领取'
+        }
+      }
+    };
+    await notificationManager.publish(req);
+  } catch (e) {
+    // 通知接口异常继续向上抛：前台调用方会据此提示用户，后台任务静默忽略
+    throw e as Error;
+  }
 }
 
 // ================= 系统日历：把“即将免费”按“开领时刻”写成日程 =================

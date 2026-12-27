@@ -7,6 +7,7 @@
 // 列表条目：title=游戏名，sub=副标题，img=封面图 URL，claim=官方领取页 URL（空则不可领取），
 // startMs=（即将免费按此排序）开领时刻，endMs=该期免费截止时刻（可选，历史记录用）
 // platform=平台标记（'mobile' 为 Android 手机免费游戏，缺省为 PC 每周免费）
+// originalPrice=原价（单位：分，如 1999 表示 $19.99；接口缺失或为 0 时不填），用于“已领取统计省下金额”
 export interface GameItem {
   title: string;
   sub: string;
@@ -15,6 +16,7 @@ export interface GameItem {
   startMs: number;
   endMs?: number;
   platform?: string;
+  originalPrice?: number;
 }
 
 export interface FreeLists {
@@ -37,6 +39,17 @@ interface DiscountSetting {
 interface KeyImage {
   type?: string;
   url?: string;
+}
+
+// 价格结构：totalPrice.originalPrice 为原价（分），免费档期时 discountPrice 为 0
+interface TotalPrice {
+  originalPrice?: number;
+  discountPrice?: number;
+  currencyCode?: string;
+}
+
+interface Price {
+  totalPrice?: TotalPrice;
 }
 
 interface PromoOffer {
@@ -77,6 +90,7 @@ interface ElementItem {
   categories?: ElementCategory[];
   productSlug?: string | null;
   urlSlug?: string;
+  price?: Price;
 }
 
 interface SearchStore {
@@ -196,6 +210,143 @@ function fmtMdHm(ms: number): string {
     pad2(d.getHours()) + ':' + pad2(d.getMinutes());
 }
 
+// 从 price.totalPrice 取原价（单位：分）；缺失/非法/≤0 返回 0
+function originalPriceOf(el: ElementItem): number {
+  const p = el.price;
+  const t = p ? p.totalPrice : undefined;
+  const v = t ? t.originalPrice : undefined;
+  if (typeof v === 'number' && isFinite(v) && v > 0) {
+    return Math.round(v);
+  }
+  return 0;
+}
+
+// ================= 纯展示/筛选辅助函数（可被单元测试直接覆盖） =================
+
+// 剩余时长格式化：如 "2天3小时" / "3小时20分" / "15分钟" / "不到1分钟"；≤0 或非法返回空串
+export function fmtDuration(msLeft: number): string {
+  if (!isFinite(msLeft) || msLeft <= 0) {
+    return '';
+  }
+  const mins: number = Math.floor(msLeft / 60000);
+  if (mins < 1) {
+    return '不到1分钟';
+  }
+  if (mins < 60) {
+    return mins + '分钟';
+  }
+  const hours: number = Math.floor(mins / 60);
+  const remMin: number = mins % 60;
+  if (hours < 24) {
+    return remMin > 0 ? hours + '小时' + remMin + '分' : hours + '小时';
+  }
+  const days: number = Math.floor(hours / 24);
+  const remHours: number = hours % 24;
+  return remHours > 0 ? days + '天' + remHours + '小时' : days + '天';
+}
+
+// 金额格式化（入参为“分”，如 1999 → "$19.99"）；≤0 或非法返回空串
+export function fmtUsd(cents: number): string {
+  if (!isFinite(cents) || cents <= 0) {
+    return '';
+  }
+  const c: number = Math.round(cents);
+  return '$' + Math.floor(c / 100) + '.' + pad2(c % 100);
+}
+
+// 标题归一化：账号同步/历史/接口三处来源写法常有差异
+// （如「Down in Bermuda（逃出百慕大）」vs「Down in Bermuda」、全/半角括号、大小写与标点），
+// 统一去掉括号补充说明与非字母数字字符后再比对，避免“明明已入库却匹配不上”。
+export function normTitle(s: string): string {
+  let t: string = s.toLowerCase();
+  t = t.replace(/[（(][^）)]*[）)]/g, '');
+  t = t.replace(/[^a-z0-9\u4e00-\u9fa5]/g, '');
+  return t;
+}
+
+// 历史状态筛选取值：全部 / 已领取 / 未领取
+export const HIST_FILTER_ALL: string = 'all';
+export const HIST_FILTER_CLAIMED: string = 'claimed';
+export const HIST_FILTER_UNCLAIMED: string = 'unclaimed';
+
+// 历史条目是否命中筛选：query=标题关键词（忽略大小写，空=不限），
+// status=all/claimed/unclaimed，year=开领年份（0=全部年份），claimed=该游戏当前是否已入库
+export function histMatch(title: string, startMs: number, claimed: boolean, query: string,
+  status: string, year: number): boolean {
+  if (year > 0 && new Date(startMs).getFullYear() !== year) {
+    return false;
+  }
+  if (status === HIST_FILTER_CLAIMED && !claimed) {
+    return false;
+  }
+  if (status === HIST_FILTER_UNCLAIMED && claimed) {
+    return false;
+  }
+  const q: string = query.trim().toLowerCase();
+  if (q.length > 0 && title.toLowerCase().indexOf(q) < 0) {
+    return false;
+  }
+  return true;
+}
+
+// “EPIC 免费周”期次键：以最近一个周四（含当天）的日期作为这一周的标识。
+// EPIC 每周四更新免费档期；每周更新提醒按该键去重，同一期只提醒一次。
+export function weeklyEditionKey(ms: number): string {
+  const d: Date = new Date(ms);
+  // 周日=0、周一=1 … 周四=4：回退到最近一个周四
+  const back: number = (d.getDay() - 4 + 7) % 7;
+  const t: Date = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  t.setDate(t.getDate() - back);
+  return t.getFullYear() + '-' + (t.getMonth() + 1) + '-' + t.getDate();
+}
+
+// 临期提醒窗口：免费结束前 24 小时内仍未领取则提醒
+export const ENDING_WINDOW_MS: number = 24 * 3600 * 1000;
+
+// 临期去重键：标题 + 截止时刻（同一期只提醒一次）
+export function endingKeyOf(title: string, endMs: number): string {
+  return title + '|' + endMs;
+}
+
+// 当前列表中“将在 ENDING_WINDOW_MS 内结束免费”的全部条目去重键（供调用方持久化）
+export function endingKeys(nowArr: GameItem[], nowMs: number): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < nowArr.length; i++) {
+    const it: GameItem = nowArr[i];
+    const end: number = typeof it.endMs === 'number' ? it.endMs : 0;
+    const left: number = end - nowMs;
+    if (end > 0 && left > 0 && left <= ENDING_WINDOW_MS) {
+      out.push(endingKeyOf(it.title, end));
+    }
+  }
+  return out;
+}
+
+// 需要在后台提醒“快结束还没领”的标题：临期内 && 未入库（归一化比对） && 本期未提醒过
+export function endingSoonTitles(nowArr: GameItem[], ownedNorm: Set<string>, doneKeys: string[],
+  nowMs: number): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < nowArr.length; i++) {
+    const it: GameItem = nowArr[i];
+    const end: number = typeof it.endMs === 'number' ? it.endMs : 0;
+    const left: number = end - nowMs;
+    if (!(end > 0 && left > 0 && left <= ENDING_WINDOW_MS)) {
+      continue;
+    }
+    const n: string = normTitle(it.title);
+    if (n.length > 0 && ownedNorm.has(n)) {
+      continue;
+    }
+    if (doneKeys.indexOf(endingKeyOf(it.title, end)) >= 0) {
+      continue;
+    }
+    if (out.indexOf(it.title) < 0) {
+      out.push(it.title);
+    }
+  }
+  return out;
+}
+
 // 从一组促销档位里挑选折扣 100% 的那一档
 // wantNow=true 选“正在进行”，false 选“即将开始（最早的）”
 function pickFree(groups: PromoGroup[] | undefined, now: number, wantNow: boolean): PromoOffer | null {
@@ -304,6 +455,10 @@ export function parseFree(text: string): FreeLists | null {
             startMs: curStart > 0 ? curStart : nowMs,
             endMs: Date.parse(cur.endDate)
           };
+          const price: number = originalPriceOf(el);
+          if (price > 0) {
+            item.originalPrice = price;
+          }
           nowArr.push(item);
           picked++;
         }
@@ -321,6 +476,10 @@ export function parseFree(text: string): FreeLists | null {
             claim: '',
             startMs: start
           };
+          const price: number = originalPriceOf(el);
+          if (price > 0) {
+            item.originalPrice = price;
+          }
           soonArr.push(item);
           picked++;
         }

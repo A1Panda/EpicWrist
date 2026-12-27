@@ -70,6 +70,7 @@ function rememberRows(rows: ExtRow[]): void {
 // startMs/endMs=该期免费开放时段，seenMs=首次被本应用检测到的时刻，
 // source=数据来源（缺省为本地检测记录；接入第三方历史源后标记 'ext'）
 // slug=EPIC 商品标识（第三方行自带 urlSlug，或从商店链接反推），仅作补图兜底用
+// price=该游戏本期原价（分，如 1999=$19.99；第三方历史源不带价格，仅本地检测记录有）
 export interface HistItem {
   t: string;
   img: string;
@@ -79,6 +80,7 @@ export interface HistItem {
   seenMs: number;
   source?: string;
   slug?: string;
+  price?: number;
 }
 
 // josephmate 条目没有封面字段，但多数行带 Steam 商店/SteamDB 链接；
@@ -238,6 +240,9 @@ function cloneWithImg(it: HistItem, img: string): HistItem {
   }
   if (it.slug && it.slug.length > 0) {
     cp.slug = it.slug;
+  }
+  if (typeof it.price === 'number' && it.price > 0) {
+    cp.price = it.price;
   }
   return cp;
 }
@@ -565,6 +570,11 @@ function compactLocal(list: HistItem[]): HistItem[] {
     if (slug.length > 0) {
       rep.slug = slug;
     }
+    const price: number = (typeof better.price === 'number' && better.price > 0) ? better.price :
+      (typeof other.price === 'number' && other.price > 0 ? other.price : 0);
+    if (price > 0) {
+      rep.price = price;
+    }
     out[hit] = rep;
   }
   return out;
@@ -629,6 +639,10 @@ export async function recordFreeNow(context: common.Context, nowArr: GameItem[])
       const slug: string = slugFromUrl(it.claim);
       if (slug.length > 0) {
         item.slug = slug;
+      }
+      // 记录原价（分）：供历史页统计“已领取省下金额”
+      if (typeof it.originalPrice === 'number' && it.originalPrice > 0) {
+        item.price = it.originalPrice;
       }
       pool.unshift(item); // 最新检测到的排最前
       added++;
@@ -923,6 +937,8 @@ export async function currentMobileFree(context: common.Context): Promise<GameIt
       img: steamCover(r),
       claim: claim,
       startMs: start,
+      // 名单只给开领日：按 EPIC“周四起免费一周”惯例补出截止时刻，卡片才能显示剩余倒计时
+      endMs: start + WEEK_MS,
       platform: PLATFORM_MOBILE
     };
     hit.push(item);

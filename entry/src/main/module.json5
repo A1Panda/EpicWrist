@@ -17,6 +17,9 @@
         "name": "ohos.permission.DETECT_GESTURE"
       },
       {
+        "name": "ohos.permission.PUBLISH_AGENT_REMINDER"
+      },
+      {
         "name": "ohos.permission.WRITE_CALENDAR",
         "reason": "$string:write_calendar_reason",
         "usedScene": {
@@ -84,6 +87,20 @@
         "srcEntry": "./ets/workability/EpicCheckWorkAbility.ets",
         "type": "workScheduler",
         "exported": false
+      },
+      {
+        "name": "EntryFormAbility",
+        "srcEntry": "./ets/widgetability/EntryFormAbility.ets",
+        "description": "$string:EntryFormAbility_desc",
+        "label": "$string:EntryFormAbility_label",
+        "type": "form",
+        "exported": false,
+        "metadata": [
+          {
+            "name": "ohos.extension.form",
+            "resource": "$profile:form_config"
+          }
+        ]
       }
     ]
   }
