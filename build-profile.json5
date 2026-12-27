@@ -1,24 +1,11 @@
 {
   "app": {
-    "signingConfigs": [
-      {
-        "name": "default",
-        "type": "HarmonyOS",
-        "material": {
-          "certpath": "C:\\Users\\A1_Pa\\.ohos\\config\\default_EpicWrist_1rHMXyiymOv3xXadkg62Oz0PDkRUUBRp6QjmphN8pN0=.cer",
-          "keyAlias": "debugKey",
-          "keyPassword": "0000001B913694E2505E2A04A4B510AD75B8AD2DA6B8DAD1845CED4593D0CED650A97786E9BBD8ECA5265F",
-          "profile": "C:\\Users\\A1_Pa\\.ohos\\config\\default_EpicWrist_1rHMXyiymOv3xXadkg62Oz0PDkRUUBRp6QjmphN8pN0=.p7b",
-          "signAlg": "SHA256withECDSA",
-          "storeFile": "C:\\Users\\A1_Pa\\.ohos\\config\\default_EpicWrist_1rHMXyiymOv3xXadkg62Oz0PDkRUUBRp6QjmphN8pN0=.p12",
-          "storePassword": "0000001B20961DB59108E42AB117152DCF7194A0E108CEBB36861B99F4CB37ACBCECC73C9F9C7E219B86FB"
-        }
-      }
-    ],
+    // 签名配置由 DevEco Studio「自动生成签名文件」在本机生成并写入，不提交到 Git。
+    // 新环境打开项目后：File → Project Structure → Signing Configs → 勾选自动生成签名文件。
+    "signingConfigs": [],
     "products": [
       {
         "name": "default",
-        "signingConfig": "default",
         "targetSdkVersion": "26.0.0",
         "compatibleSdkVersion": "26.0.0",
         "runtimeOS": "HarmonyOS",
