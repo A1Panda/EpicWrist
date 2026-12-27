@@ -6,7 +6,6 @@
 // 说明：后台任务（WorkScheduler）无 UI 无法模拟网页点击，因此自动领取必须在应用前台本页面内完成。
 
 import { common } from '@kit.AbilityKit';
-import { router } from '@kit.ArkUI';
 import { webview } from '@kit.ArkWeb';
 import {
   CLAIM_HISTORY_URL,
@@ -66,7 +65,7 @@ struct Claim {
 
   aboutToAppear(): void {
     // 解析路由参数
-    const p = router.getParams() as Record<string, string>;
+    const p = this.getUIContext().getRouter().getParams() as Record<string, string>;
     const m: string = p['mode'] !== undefined ? p['mode'] : 'auto';
     this.mode = m === 'login' ? 'login' : (m === 'sync' ? 'sync' : 'auto');
     if (this.mode === 'login') {
@@ -349,7 +348,7 @@ struct Claim {
     }
     this.diagLog = arr;
     // 同步写入持久化运行日志，供设置页“运行日志”查看、复制发给开发者调试
-    appendLog(getContext(this) as common.Context, '自动领取', line).catch(() => {
+    appendLog(this.getUIContext().getHostContext() as common.Context, '自动领取', line).catch(() => {
     });
   }
 
@@ -361,7 +360,7 @@ struct Claim {
     }
     this.okTitles = arr;
     const one: string[] = [title];
-    markClaimed(getContext(this) as common.Context, one).catch(() => {
+    markClaimed(this.getUIContext().getHostContext() as common.Context, one).catch(() => {
     });
   }
 
@@ -479,7 +478,7 @@ struct Claim {
       this.navResolve = null;
       r();
     }
-    router.back();
+    this.getUIContext().getRouter().back();
   }
 
   // ================= 注入脚本 =================
@@ -776,14 +775,14 @@ struct Claim {
     if (all.length === 0) {
       this.busy = false;
       this.curInfo = '未读取到购买记录：可先在下方网页登录账号后点“重新同步”；若已登录，请把下方“页面诊断”反馈给开发者';
-      appendLog(getContext(this) as common.Context, '同步已拥有',
+      appendLog(this.getUIContext().getHostContext() as common.Context, '同步已拥有',
         '未读取到任何记录；页面诊断：' + this.syncNote + '；结构取样：' + this.syncProbe).catch(() => {
       });
       return;
     }
     try {
-      await saveOwned(getContext(this) as common.Context, all);
-      appendLog(getContext(this) as common.Context, '同步已拥有',
+      await saveOwned(this.getUIContext().getHostContext() as common.Context, all);
+      appendLog(this.getUIContext().getHostContext() as common.Context, '同步已拥有',
         '读取到 ' + all.length + ' 条记录；页面诊断：' + this.syncNote + '；结构取样：' + this.syncProbe).catch(() => {
       });
     } catch (e) {

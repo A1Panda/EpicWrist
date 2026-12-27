@@ -7,14 +7,13 @@
 
 import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { resourceManager } from '@kit.LocalizationKit';
-import { preferences } from '@kit.ArkData';
 import { window } from '@kit.ArkUI';
+import { FREE_STORE, getStoreSync } from './Store';
 
 export const THEME_FOLLOW: number = 0;
 export const THEME_LIGHT: number = 1;
 export const THEME_DARK: number = 2;
 const THEME_KEY: string = 'themeMode';
-const STORE: string = 'epic_free_state';
 
 // 页面用色键：深/浅各给一套，取色一律走 appPal(mode, sysDark) 之后的三态解析。
 export interface AppPal {
@@ -118,7 +117,7 @@ export function systemDarkOf(ctx: common.Context): boolean {
 // 读取持久化外观模式（EntryAbility 启动时同步读，赶在首帧渲染前定色模式）
 export function readThemePref(ctx: common.Context): number {
   try {
-    const p = preferences.getPreferencesSync(ctx, { name: STORE });
+    const p = getStoreSync(ctx, FREE_STORE);
     const v = p.getSync(THEME_KEY, THEME_FOLLOW) as number;
     if (v === THEME_LIGHT || v === THEME_DARK || v === THEME_FOLLOW) {
       return v;
@@ -130,7 +129,7 @@ export function readThemePref(ctx: common.Context): number {
 
 export function saveThemePref(ctx: common.Context, mode: number): void {
   try {
-    const p = preferences.getPreferencesSync(ctx, { name: STORE });
+    const p = getStoreSync(ctx, FREE_STORE);
     p.putSync(THEME_KEY, mode);
     p.flush().catch(() => {
     });

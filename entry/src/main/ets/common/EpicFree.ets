@@ -2,12 +2,23 @@
 // Index.ets（页面）与 EpicCheckWorkAbility（WorkScheduler 后台任务）共用本模块，
 // 保证“已见名单 + 新增判定 + 通知文案/ID”行为一致。
 
-import { BusinessError } from '@kit.BasicServicesKit';
-import { http } from '@kit.NetworkKit';
-import { preferences } from '@kit.ArkData';
 import { notificationManager } from '@kit.NotificationKit';
 import { common } from '@kit.AbilityKit';
 import { calendarManager } from '@kit.CalendarKit';
+import {
+  GameItem,
+  FreeLists,
+  MAX_NOW,
+  MAX_SOON,
+  parseFree,
+  parseDiagText
+} from './FreeParse';
+import { FREE_STORE, getStore } from './Store';
+import { httpGetText } from './Http';
+
+// 纯解析逻辑与数据模型已抽到 FreeParse.ets（不依赖 @kit，便于本地单元测试），
+// 这里统一再导出，页面/后台任务/历史模块继续从本模块引用。
+export { GameItem, FreeLists, MAX_NOW, MAX_SOON, parseFree, parseDiagText, FREE_STORE };
 
 // ================= 常量 =================
 
@@ -16,14 +27,10 @@ export const API_URL: string = 'https://store-site-backend-static.ak.epicgames.c
 // 商店区域/语言。全球免费赠送基本同步，用美国区数据源即可。
 export const API_LOCALE: string = 'en-US';
 export const API_COUNTRY: string = 'US';
-// 各分区最多展示条数
-export const MAX_NOW: number = 3;
-export const MAX_SOON: number = 5;
 // 回到前台超过该间隔才自动重新拉取（毫秒）
 export const REFRESH_GAP_MS: number = 5 * 60 * 1000;
 
-// preferences 存档名与键（页面与后台任务共用同一份数据）
-export const FREE_STORE: string = 'epic_free_state';
+// preferences 键（页面与后台任务共用同一份存档 epic_free_state，见 Store.ets）
 export const SEEN_KEY: string = 'seenFree';        // 已见/已提醒过的免费游戏标题数组
 export const NOTIFY_KEY: string = 'notifyEnabled'; // “新免费提醒”开关偏好
 export const CLAIM_MODE_KEY: string = 'claimAuto';  // 领取方式：true=自动领取 false=跳转领取
@@ -63,25 +70,7 @@ export const WORK_ABILITY: string = 'EpicCheckWorkAbility';
 // 周期任务建议间隔（毫秒）。系统还会按应用活跃分组进一步限制实际触发频率。
 export const CHECK_CYCLE_MS: number = 12 * 60 * 60 * 1000;
 
-// ================= 数据模型 =================
-
-// 列表条目：title=游戏名，sub=副标题，img=封面图 URL，claim=官方领取页 URL（空则不可领取），
-// startMs=（即将免费按此排序）开领时刻，endMs=该期免费截止时刻（可选，历史记录用）
-// platform=平台标记（'mobile' 为 Android 手机免费游戏，缺省为 PC 每周免费）
-export interface GameItem {
-  title: string;
-  sub: string;
-  img: string;
-  claim: string;
-  startMs: number;
-  endMs?: number;
-  platform?: string;
-}
-
-export interface FreeLists {
-  nowArr: GameItem[];
-  soonArr: GameItem[];
-}
+// ================= 数据模型（仅本模块使用） =================
 
 // 弱网兜底缓存：最近一次成功拉到的列表（结构同 FreeLists，另记存档时刻便于诊断）
 export interface LastLists {
@@ -96,311 +85,26 @@ export interface ClaimTask {
   url: string;
 }
 
-// EPIC 返回 JSON 结构（只声明用到的字段）
-interface DiscountSetting {
-  discountPercentage: number;
-}
+// ================= 抓取 =================
 
-interface KeyImage {
-  type?: string;
-  url?: string;
-}
-
-interface PromoOffer {
-  startDate: string;
-  endDate: string;
-  discountSetting?: DiscountSetting;
-}
-
-interface PromoGroup {
-  promotionalOffers?: PromoOffer[];
-}
-
-interface Promotions {
-  promotionalOffers?: PromoGroup[];
-  upcomingPromotionalOffers?: PromoGroup[];
-}
-
-// 商店页地址映射（catalogNs.mappings 里的 productHome slug 可直接拼成 /p/<slug>）
-interface NsMapping {
-  pageSlug?: string;
-  pageType?: string;
-}
-
-interface CatalogNs {
-  mappings?: NsMapping[];
-}
-
-interface ElementItem {
-  title?: string;
-  offerType?: string;
-  promotions?: Promotions;
-  keyImages?: KeyImage[];
-  catalogNs?: CatalogNs;
-}
-
-interface SearchStore {
-  elements?: ElementItem[];
-}
-
-interface Catalog {
-  searchStore?: SearchStore;
-}
-
-interface EpicData {
-  Catalog?: Catalog;
-}
-
-interface EpicResponse {
-  data?: EpicData;
-}
-
-// 没有产品页映射时的兜底：EPIC 免费游戏专区（已登录状态下列出本期可领取）
-const CLAIM_FALLBACK: string = 'https://store.epicgames.com/free-games';
-// 封面图类型优先级（横版宣传图优先，其次竖版封面，找不到再退回任意图）
-const IMG_PREF: string[] = [
-  'DieselStoreFrontWide',
-  'OfferImageWide',
-  'VaultOpened',
-  'DieselGameBoxTall',
-  'OfferImageTall',
-  'Thumbnail'
-];
-
-// ================= 工具函数 =================
-
-function pad2(n: number): string {
-  return n < 10 ? '0' + n : '' + n;
-}
-
-// 是否算“可领取主体”（排除皮肤/DLC/附加内容）
-function isGameType(type?: string): boolean {
-  return type === 'BASE_GAME' || type === 'EDITION' || type === 'BUNDLE';
-}
-
-// 从 keyImages 里按优先级挑一张适合列表的封面
-function pickGameImage(images: KeyImage[] | undefined): string {
-  if (!images) {
-    return '';
-  }
-  for (let i = 0; i < IMG_PREF.length; i++) {
-    const pref = IMG_PREF[i];
-    for (let j = 0; j < images.length; j++) {
-      const u = images[j].url;
-      if (u && images[j].type === pref) {
-        return u;
-      }
-    }
-  }
-  // 没有命中优先类型则退回第一张有地址的图
-  for (let j = 0; j < images.length; j++) {
-    const u = images[j].url;
-    if (u) {
-      return u;
-    }
-  }
-  return '';
-}
-
-// 拼出官方商店领取/详情页地址（登录后点“获取”即入库）
-function claimUrlOf(el: ElementItem): string {
-  const ns = el.catalogNs;
-  if (ns && ns.mappings) {
-    for (let i = 0; i < ns.mappings.length; i++) {
-      const mp = ns.mappings[i];
-      const slug = mp.pageSlug;
-      if (slug && mp.pageType === 'productHome') {
-        return 'https://store.epicgames.com/p/' + slug;
-      }
-    }
-  }
-  return CLAIM_FALLBACK;
-}
-
-// 毫秒时间格式化为本地时间 "M-d HH:mm"
-function fmtMdHm(ms: number): string {
-  if (!isFinite(ms)) {
-    return '';
-  }
-  const d = new Date(ms);
-  return (d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' +
-    pad2(d.getHours()) + ':' + pad2(d.getMinutes());
-}
-
-// 从一组促销档位里挑选折扣 100% 的那一档
-// wantNow=true 选“正在进行”，false 选“即将开始（最早的）”
-function pickFree(groups: PromoGroup[] | undefined, now: number, wantNow: boolean): PromoOffer | null {
-  if (!groups) {
-    return null;
-  }
-  let best: PromoOffer | null = null;
-  for (const g of groups) {
-    const list = g.promotionalOffers;
-    if (!list) {
-      continue;
-    }
-    for (const offer of list) {
-      const setting = offer.discountSetting;
-      if (!setting || setting.discountPercentage !== 0) {
-        continue;
-      }
-      const start: number = Date.parse(offer.startDate);
-      const end: number = Date.parse(offer.endDate);
-      if (wantNow) {
-        // 正在进行的免费领取，选最早结束的
-        if (start <= now && end > now) {
-          if (best === null || end < Date.parse(best.endDate)) {
-            best = offer;
-          }
-        }
-      } else if (start > now) {
-        // 即将开始的免费领取，选最早开始的
-        if (best === null || start < Date.parse(best.startDate)) {
-          best = offer;
-        }
-      }
-    }
-  }
-  return best;
-}
-
-// ================= 抓取与解析 =================
-
-// 请求一次接口；拿到文本 resolve；网络/非 200/超时一律 reject。
-// 内置 12s 看门狗：极差网络下若连接半开、响应迟迟不回来（readTimeout 不触发），
-// 也会强制按失败收尾，保证调用方永远不会停在“一直加载中”。
-// 超时值刻意压短（连接 5s / 读取 10s）：接口响应是小 JSON，弱网下尽快失败并回落到本地缓存，
-// 比让用户盯着整页 Loading 十几秒要好。
-function requestText(url: string, errName: string, header?: Object): Promise<string> {
-  return new Promise<string>((resolve, reject) => {
-    const req = http.createHttp();
-    let done: boolean = false;
-    const finishErr = (e: BusinessError): void => {
-      if (done) {
-        return;
-      }
-      done = true;
-      try {
-        req.destroy();
-      } catch (e2) {
-      }
-      reject(e);
-    };
-    const guard: number = setTimeout(() => {
-      const te: BusinessError = { code: 10505002, name: 'TimeoutError', message: errName + '超时' } as BusinessError;
-      finishErr(te);
-    }, 12000);
-    const options: http.HttpRequestOptions = {
-      method: http.RequestMethod.GET,
+// PC 每周免费促销接口。
+// 统一走 Http.ets：连接 5s / 读取 10s / 整体 12s 看门狗，
+// 极差网络下若连接半开、响应迟迟不回来也会强制按失败收尾，避免一直“加载中”。
+export function requestFreeText(): Promise<string> {
+  return httpGetText(
+    API_URL + '?locale=' + API_LOCALE + '&country=' + API_COUNTRY + '&allowCountries=' + API_COUNTRY,
+    {
       connectTimeout: 5000,
       readTimeout: 10000,
-      expectDataType: http.HttpDataType.STRING
-    };
-    if (header !== undefined) {
-      options.header = header;
+      guardMs: 12000,
+      label: 'EPIC 接口请求'
     }
-    req.request(
-      url,
-      options,
-      (err: BusinessError, data: http.HttpResponse) => {
-        clearTimeout(guard);
-        if (done) {
-          return;
-        }
-        done = true;
-        req.destroy();
-        if (!err && data.responseCode === 200) {
-          resolve(String(data.result));
-        } else if (err) {
-          reject(err);
-        } else {
-          // HTTP 层成功但状态码非 200（如 Cloudflare 403）：把状态码放进错误，供上层日志定位
-          const be: BusinessError = {
-            code: data.responseCode,
-            name: 'HttpError',
-            message: errName + ' HTTP ' + data.responseCode
-          } as BusinessError;
-          reject(be);
-        }
-      }
-    );
-  });
-}
-
-// PC 每周免费促销接口
-export function requestFreeText(): Promise<string> {
-  return requestText(
-    API_URL + '?locale=' + API_LOCALE + '&country=' + API_COUNTRY + '&allowCountries=' + API_COUNTRY,
-    'EPIC 接口请求'
   );
 }
 
-// 手机限免改由 FreeHistory.currentMobileFree（josephmate 名单 platform=android 行）提供，接口请求已废弃。
-
-// 解析接口文本，分类出“现在免费”与“即将免费”
-// 返回 null 表示数据格式异常（页面应显示失败；后台任务应静默跳过本次）
-export function parseFree(text: string): FreeLists | null {
-  try {
-    const resp: EpicResponse = JSON.parse(text) as EpicResponse;
-    const data = resp.data;
-    const catalog = data ? data.Catalog : undefined;
-    const store = catalog ? catalog.searchStore : undefined;
-    const elements = store ? store.elements : undefined;
-    if (!elements) {
-      return null;
-    }
-
-    const nowMs: number = Date.now();
-    const nowArr: GameItem[] = [];
-    const soonArr: GameItem[] = [];
-    for (const el of elements) {
-      if (!el.title || !isGameType(el.offerType)) {
-        continue;
-      }
-      const promo = el.promotions;
-      if (!promo) {
-        continue;
-      }
-      // 正在免费领取
-      const cur = pickFree(promo.promotionalOffers, nowMs, true);
-      if (cur) {
-        if (nowArr.length < MAX_NOW) {
-          // 档期起点用促销真实 startDate：一款游戏连续免费多天时，
-          // 若按“检测时刻”当 startMs，跨天检测会生成不同的“标题|日期”去重键，
-          // 导致同一期被当成多期重复写入历史；用真实开领日则整期恒定。
-          const curStart: number = Date.parse(cur.startDate);
-          const item: GameItem = {
-            title: el.title,
-            sub: '免费至 ' + fmtMdHm(Date.parse(cur.endDate)),
-            img: pickGameImage(el.keyImages),
-            claim: claimUrlOf(el),
-            startMs: curStart > 0 ? curStart : nowMs,
-            endMs: Date.parse(cur.endDate)
-          };
-          nowArr.push(item);
-        }
-        continue;
-      }
-      // 即将开始免费领取
-      const up = pickFree(promo.upcomingPromotionalOffers, nowMs, false);
-      if (up && soonArr.length < MAX_SOON) {
-        const start: number = Date.parse(up.startDate);
-        const item: GameItem = {
-          title: el.title,
-          sub: fmtMdHm(start) + ' 起免费',
-          img: pickGameImage(el.keyImages),
-          claim: '',
-          startMs: start
-        };
-        soonArr.push(item);
-      }
-    }
-    soonArr.sort((a: GameItem, b: GameItem): number => a.startMs - b.startMs);
-    const lists: FreeLists = { nowArr: nowArr, soonArr: soonArr };
-    return lists;
-  } catch (e) {
-    return null;
-  }
+// 两位补零：日历文案格式化用
+function pad2(n: number): string {
+  return n < 10 ? '0' + n : '' + n;
 }
 
 // ================= 已见名单（本地持久化） =================
@@ -408,7 +112,7 @@ export function parseFree(text: string): FreeLists | null {
 // 读取“已见免费游戏标题”，异常时返回空数组
 export async function readSeen(context: common.Context): Promise<string[]> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     const raw = p.getSync(SEEN_KEY, '[]') as string;
     const arr = JSON.parse(raw) as string[];
     return arr instanceof Array ? arr : [];
@@ -420,7 +124,7 @@ export async function readSeen(context: common.Context): Promise<string[]> {
 // 覆盖写入“已见名单”（拉取成功后调用，避免同一游戏反复提醒）
 export async function saveSeen(context: common.Context, list: string[]): Promise<void> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     p.putSync(SEEN_KEY, JSON.stringify(list));
     await p.flush();
   } catch (e) {
@@ -431,7 +135,7 @@ export async function saveSeen(context: common.Context, list: string[]): Promise
 // 存档“最近一次成功拉到的列表”，供弱网/离线时秒开兜底（每次拉取成功后写入）
 export async function saveLastLists(context: common.Context, nowArr: GameItem[], soonArr: GameItem[]): Promise<void> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     const save: LastLists = { nowArr: nowArr, soonArr: soonArr, at: Date.now() };
     p.putSync(LAST_LISTS_KEY, JSON.stringify(save));
     await p.flush();
@@ -443,7 +147,7 @@ export async function saveLastLists(context: common.Context, nowArr: GameItem[],
 // 读取“最近一次成功拉到的列表”；无缓存或数据损坏返回 null
 export async function readLastLists(context: common.Context): Promise<LastLists | null> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     const raw = p.getSync(LAST_LISTS_KEY, '') as string;
     if (raw.length === 0) {
       return null;
@@ -461,7 +165,7 @@ export async function readLastLists(context: common.Context): Promise<LastLists 
 // 存档“最近一次成功拉到的手机免费游戏”，供名单源暂缺/弱网时兜底
 export async function saveLastMobile(context: common.Context, mobileArr: GameItem[]): Promise<void> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     p.putSync(LAST_MOBILE_KEY, JSON.stringify(mobileArr));
     await p.flush();
   } catch (e) {
@@ -472,7 +176,7 @@ export async function saveLastMobile(context: common.Context, mobileArr: GameIte
 // 读取“最近一次成功拉到的手机免费游戏”；无缓存或数据损坏返回空数组
 export async function readLastMobile(context: common.Context): Promise<GameItem[]> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     const raw = p.getSync(LAST_MOBILE_KEY, '') as string;
     if (raw.length === 0) {
       return [];
@@ -487,7 +191,7 @@ export async function readLastMobile(context: common.Context): Promise<GameItem[
 // 读取“新免费提醒”开关偏好
 export async function readNotifyEnabled(context: common.Context): Promise<boolean> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     const v = p.getSync(NOTIFY_KEY, false);
     return v === true;
   } catch (e) {
@@ -498,7 +202,7 @@ export async function readNotifyEnabled(context: common.Context): Promise<boolea
 // 写入“新免费提醒”开关偏好
 export async function saveNotifyEnabled(context: common.Context, on: boolean): Promise<void> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     p.putSync(NOTIFY_KEY, on);
     await p.flush();
   } catch (e) {
@@ -509,7 +213,7 @@ export async function saveNotifyEnabled(context: common.Context, on: boolean): P
 // 读取“领取方式”偏好（true=自动领取，false=跳转领取）
 export async function readClaimAuto(context: common.Context): Promise<boolean> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     const v = p.getSync(CLAIM_MODE_KEY, false);
     return v === true;
   } catch (e) {
@@ -520,7 +224,7 @@ export async function readClaimAuto(context: common.Context): Promise<boolean> {
 // 写入“领取方式”偏好
 export async function saveClaimAuto(context: common.Context, on: boolean): Promise<void> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     p.putSync(CLAIM_MODE_KEY, on);
     await p.flush();
   } catch (e) {
@@ -531,7 +235,7 @@ export async function saveClaimAuto(context: common.Context, on: boolean): Promi
 // 读取“智感握持”开关偏好（默认开启：悬浮按钮跟随左右手握持自动换角）
 export async function readGripAdapt(context: common.Context): Promise<boolean> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     const v = p.getSync(GRIP_KEY, true);
     return v !== false;
   } catch (e) {
@@ -542,7 +246,7 @@ export async function readGripAdapt(context: common.Context): Promise<boolean> {
 // 写入“智感握持”开关偏好
 export async function saveGripAdapt(context: common.Context, on: boolean): Promise<void> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     p.putSync(GRIP_KEY, on);
     await p.flush();
   } catch (e) {
@@ -553,7 +257,7 @@ export async function saveGripAdapt(context: common.Context, on: boolean): Promi
 // 读取“智感握持”手动固定角偏好（默认右下角，仅智感握持关闭时生效）
 export async function readFabRight(context: common.Context): Promise<boolean> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     const v = p.getSync(FAB_RIGHT_KEY, true);
     return v !== false;
   } catch (e) {
@@ -564,7 +268,7 @@ export async function readFabRight(context: common.Context): Promise<boolean> {
 // 写入“智感握持”手动固定角偏好
 export async function saveFabRight(context: common.Context, right: boolean): Promise<void> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     p.putSync(FAB_RIGHT_KEY, right);
     await p.flush();
   } catch (e) {
@@ -575,7 +279,7 @@ export async function saveFabRight(context: common.Context, right: boolean): Pro
 // 读取“沉浸光效强度”档位偏好（0=柔和 1=标准 2=增强；默认标准档）
 export async function readGlowLevel(context: common.Context): Promise<number> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     const v = p.getSync(GLOW_KEY, 1) as number;
     if (v === 0 || v === 1 || v === 2) {
       return v;
@@ -588,7 +292,7 @@ export async function readGlowLevel(context: common.Context): Promise<number> {
 // 写入“沉浸光效强度”档位偏好
 export async function saveGlowLevel(context: common.Context, level: number): Promise<void> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     p.putSync(GLOW_KEY, level);
     await p.flush();
   } catch (e) {
@@ -599,7 +303,7 @@ export async function saveGlowLevel(context: common.Context, level: number): Pro
 // 读取“已自动领取成功”的游戏标题数组
 export async function readClaimed(context: common.Context): Promise<string[]> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     const raw = p.getSync(CLAIMED_KEY, '[]') as string;
     const arr = JSON.parse(raw) as string[];
     return arr instanceof Array ? arr : [];
@@ -618,7 +322,7 @@ export async function markClaimed(context: common.Context, titles: string[]): Pr
         cur.push(t);
       }
     }
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     p.putSync(CLAIMED_KEY, JSON.stringify(cur));
     await p.flush();
   } catch (e) {
@@ -629,7 +333,7 @@ export async function markClaimed(context: common.Context, titles: string[]): Pr
 // 读取从账号「交易→购买」页同步到的“已拥有”游戏标题数组
 export async function readOwned(context: common.Context): Promise<string[]> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     const raw = p.getSync(OWNED_KEY, '[]') as string;
     const arr = JSON.parse(raw) as string[];
     return arr instanceof Array ? arr : [];
@@ -641,7 +345,7 @@ export async function readOwned(context: common.Context): Promise<string[]> {
 // 覆盖写入“已拥有”游戏标题（账号同步结果，整体替换而非累加）
 export async function saveOwned(context: common.Context, titles: string[]): Promise<void> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     p.putSync(OWNED_KEY, JSON.stringify(titles));
     await p.flush();
   } catch (e) {
@@ -684,15 +388,16 @@ export function mergeSeen(seen: string[], nowArr: GameItem[]): string[] {
 // ================= 系统通知 =================
 
 // 发布“EPIC 有新免费游戏”通知。
-// requestPermission=true（前台页面调用）：通知未开启时主动请求授权；
+// requestPermission=true（前台页面调用）：通知未开启时主动请求授权（需传前台 UIAbilityContext）；
 // requestPermission=false（后台任务调用）：未开启则静默跳过，避免后台弹窗。
-export async function publishFreeNotice(titles: string[], requestPermission: boolean): Promise<void> {
+export async function publishFreeNotice(titles: string[], requestPermission: boolean,
+  abilityCtx?: common.UIAbilityContext): Promise<void> {
   const enabled: boolean = await notificationManager.isNotificationEnabled();
   if (!enabled) {
-    if (!requestPermission) {
+    if (!requestPermission || abilityCtx === undefined) {
       return;
     }
-    await notificationManager.requestEnableNotification();
+    await notificationManager.requestEnableNotification(abilityCtx);
   }
   const req: notificationManager.NotificationRequest = {
     id: NOTICE_ID,
@@ -744,7 +449,7 @@ function fmtFreeAt(ms: number): string {
 // 读取“自动把即将免费加入日历”开关偏好
 export async function readCalOn(context: common.Context): Promise<boolean> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     const v = p.getSync(CAL_KEY, false);
     return v === true;
   } catch (e) {
@@ -755,7 +460,7 @@ export async function readCalOn(context: common.Context): Promise<boolean> {
 // 写入“自动把即将免费加入日历”开关偏好
 export async function saveCalOn(context: common.Context, on: boolean): Promise<void> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     p.putSync(CAL_KEY, on);
     await p.flush();
   } catch (e) {
@@ -766,7 +471,7 @@ export async function saveCalOn(context: common.Context, on: boolean): Promise<v
 // 读取“已写入日程”键数组（异常时返回空数组）
 async function readCalDone(context: common.Context): Promise<string[]> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     const raw = p.getSync(CAL_DONE_KEY, '[]') as string;
     const arr = JSON.parse(raw) as string[];
     return arr instanceof Array ? arr : [];
@@ -778,7 +483,7 @@ async function readCalDone(context: common.Context): Promise<string[]> {
 // 覆盖写入“已写入日程”键数组
 async function saveCalDone(context: common.Context, list: string[]): Promise<void> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     p.putSync(CAL_DONE_KEY, JSON.stringify(list));
     await p.flush();
   } catch (e) {

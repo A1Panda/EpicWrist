@@ -12,6 +12,7 @@ import {
   freshTitles,
   mergeSeen,
   parseFree,
+  parseDiagText,
   requestFreeText,
   publishFreeNotice,
   GameItem
@@ -42,6 +43,13 @@ export default class EpicCheckWorkAbility extends WorkSchedulerExtensionAbility 
       if (lists === null) {
         hilog.warn(DOMAIN, TAG, 'payload invalid, skip');
         return;
+      }
+      // 解析诊断写入 hilog：接口字段/类型变化导致列表为空时，日志里能直接看到被过滤条目的分布
+      hilog.info(DOMAIN, TAG, 'parse ok: now=%{public}d soon=%{public}d %{public}s',
+        lists.nowArr.length, lists.soonArr.length, parseDiagText(lists));
+      if (lists.nowArr.length === 0 && lists.soonArr.length === 0 && lists.total > 0) {
+        hilog.warn(DOMAIN, TAG, 'API returned %{public}d elements but none usable, parser rules may be outdated: %{public}s',
+          lists.total, parseDiagText(lists));
       }
       const nowArr: GameItem[] = lists.nowArr;
       if (nowArr.length === 0) {

@@ -1,5 +1,5 @@
 import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
-import { promptAction, router, uiMaterial } from '@kit.ArkUI';
+import { uiMaterial } from '@kit.ArkUI';
 import { notificationManager } from '@kit.NotificationKit';
 import { workScheduler } from '@kit.BackgroundTasksKit';
 import { motion } from '@kit.MultimodalAwarenessKit';
@@ -12,6 +12,7 @@ import {
   GameItem,
   ClaimTask,
   parseFree,
+  parseDiagText,
   requestFreeText,
   readSeen,
   saveSeen,
@@ -88,12 +89,6 @@ const NAV_PILL_H: number = 38;             // 选中高亮块高
 // 历史列表按开领时刻倒序，天然按“年-月”连续成段；这里负责分组的键/标题，
 // 以及把“可见窗口终点”对齐到整月末尾——保证追加加载时不会把某个月份切成两半重复显示标题。
 
-// 历史分组的展示结构：label=月份标题（如 2026年9月），items=该月卡片（保持倒序）
-interface HistGroup {
-  label: string;
-  items: HistItem[];
-}
-
 // 分组键：形如 “2026-9”
 function histMonthKey(h: HistItem): string {
   const d: Date = new Date(h.startMs);
@@ -117,6 +112,77 @@ function histAlignMonthEnd(list: HistItem[], target: number): number {
     end++;
   }
   return end;
+}
+
+// ================= 历史列表：List + LazyForEach =================
+// 历史条目可能上千条，改由 LazyForEach 只构建可见区域内的行。
+
+// 懒加载行：header=true 为月份标题行（如 2026年9月），否则为一张游戏卡片行
+class HistRow {
+  key: string = '';
+  header: boolean = false;
+  label: string = '';
+  item: HistItem | null = null;
+  rank: number = 0;
+}
+
+// LazyForEach 数据源：行数据整体替换时通知重新取数
+class HistDataSource implements IDataSource {
+  private rows: HistRow[] = [];
+  private listeners: DataChangeListener[] = [];
+
+  totalCount(): number {
+    return this.rows.length;
+  }
+
+  getData(index: number): Object {
+    return this.rows[index];
+  }
+
+  registerDataChangeListener(listener: DataChangeListener): void {
+    if (this.listeners.indexOf(listener) < 0) {
+      this.listeners.push(listener);
+    }
+  }
+
+  unregisterDataChangeListener(listener: DataChangeListener): void {
+    const idx: number = this.listeners.indexOf(listener);
+    if (idx >= 0) {
+      this.listeners.splice(idx, 1);
+    }
+  }
+
+  setRows(rows: HistRow[]): void {
+    this.rows = rows;
+    for (let i = 0; i < this.listeners.length; i++) {
+      this.listeners[i].onDataReloaded();
+    }
+  }
+}
+
+// 把可见历史条目展开成“月份标题 + 卡片”扁平行（按月分组：同月只在首条前插入一个标题行）
+function histRowsOf(list: HistItem[]): HistRow[] {
+  const rows: HistRow[] = [];
+  let lastKey: string = '';
+  for (let i = 0; i < list.length; i++) {
+    const it: HistItem = list[i];
+    const key: string = histMonthKey(it);
+    if (key !== lastKey) {
+      const head: HistRow = new HistRow();
+      head.key = 'H|' + key;
+      head.header = true;
+      head.label = histMonthLabel(it);
+      head.rank = i;
+      rows.push(head);
+      lastKey = key;
+    }
+    const row: HistRow = new HistRow();
+    row.key = 'I|' + it.t + '|' + it.startMs + '|' + it.seenMs;
+    row.item = it;
+    row.rank = i + 1;
+    rows.push(row);
+  }
+  return rows;
 }
 
 // ================= 页面 =================
@@ -179,6 +245,8 @@ struct Index {
   @State histFetching: boolean = false;
   // 历史页补图是否进行中（只对可见窗口补、单飞，避免并发重复请求）
   private histFillBusy: boolean = false;
+  // 历史列表懒加载数据源（与 histShown 同步，随可见窗口变化刷新）
+  private histDS: HistDataSource = new HistDataSource();
 
   aboutToAppear(): void {
     // 握持手监听在 initState 读完好偏好后再按开关决定是否开启
@@ -231,7 +299,7 @@ struct Index {
     // 本次启动读到的缓存存档时刻；-1 表示无可用缓存
     let cacheAt: number = -1;
     try {
-      const ctx = getContext(this) as common.Context;
+      const ctx = this.getUIContext().getHostContext() as common.Context;
       const seen: string[] = await readSeen(ctx);
       this.seenFree = seen;
       const on: boolean = await readNotifyEnabled(ctx);
@@ -261,6 +329,7 @@ struct Index {
       this.histList = hist;
       // 首次只展示约一页（终点对齐到整月，月份标题不会被截断），其余滑动到底部按需追加
       this.histShown = hist.slice(0, histAlignMonthEnd(hist, Math.min(HIST_PAGE, hist.length)));
+      this.syncHistDS();
       // 弱网兜底：先读“最近一次成功列表”的本地缓存，有货就先铺出秒开
       const cached: LastLists | null = await readLastLists(ctx);
       if (cached !== null && (cached.nowArr.length > 0 || cached.soonArr.length > 0)) {
@@ -332,7 +401,7 @@ struct Index {
     requestFreeText().then((text: string) => {
       this.fetchMobileAndApply(text);
     }).catch(() => {
-      appendLog(getContext(this) as common.Context, '免费列表', 'PC 免费接口请求失败');
+      appendLog(this.getUIContext().getHostContext() as common.Context, '免费列表', 'PC 免费接口请求失败');
       this.inflight = false;
       this.refreshing = false;
       this.loading = false;
@@ -345,28 +414,28 @@ struct Index {
   // EPIC 手机接口拦原生 http（Cloudflare 403），改从历史页同源的 josephmate 名单
   // （platform=android 行）取“当前窗口内”的手机限免；名单无进行中条目时读本地缓存兜底。
   private fetchMobileAndApply(text: string): void {
-    currentMobileFree(getContext(this) as common.Context).then((mobileArr: GameItem[]) => {
+    currentMobileFree(this.getUIContext().getHostContext() as common.Context).then((mobileArr: GameItem[]) => {
       if (mobileArr.length > 0) {
-        appendLog(getContext(this) as common.Context, '手机免费', '历史名单解析到 ' + mobileArr.length + ' 款');
-        saveLastMobile(getContext(this) as common.Context, mobileArr);
+        appendLog(this.getUIContext().getHostContext() as common.Context, '手机免费', '历史名单解析到 ' + mobileArr.length + ' 款');
+        saveLastMobile(this.getUIContext().getHostContext() as common.Context, mobileArr);
         this.apply(text, mobileArr);
       } else {
-        appendLog(getContext(this) as common.Context, '手机免费', '历史名单无进行中的手机限免，改用本地缓存');
+        appendLog(this.getUIContext().getHostContext() as common.Context, '手机免费', '历史名单无进行中的手机限免，改用本地缓存');
         this.applyCachedMobile(text);
       }
     }).catch(() => {
-      appendLog(getContext(this) as common.Context, '手机免费', '历史名单读取失败，改用本地缓存');
+      appendLog(this.getUIContext().getHostContext() as common.Context, '手机免费', '历史名单读取失败，改用本地缓存');
       this.applyCachedMobile(text);
     });
   }
 
   // 本地手机缓存兜底展示（保存自最近一次名单解析成功）
   private applyCachedMobile(text: string): void {
-    readLastMobile(getContext(this) as common.Context).then((cached: GameItem[]) => {
-      appendLog(getContext(this) as common.Context, '手机免费', '本地缓存 ' + cached.length + ' 款');
+    readLastMobile(this.getUIContext().getHostContext() as common.Context).then((cached: GameItem[]) => {
+      appendLog(this.getUIContext().getHostContext() as common.Context, '手机免费', '本地缓存 ' + cached.length + ' 款');
       this.apply(text, cached);
     }).catch(() => {
-      appendLog(getContext(this) as common.Context, '手机免费', '本地缓存读取失败，仅展示 PC 免费');
+      appendLog(this.getUIContext().getHostContext() as common.Context, '手机免费', '本地缓存读取失败，仅展示 PC 免费');
       this.apply(text, []);
     });
   }
@@ -374,7 +443,7 @@ struct Index {
   apply(text: string, mobileArr: GameItem[]): void {
     const lists = parseFree(text);
     if (lists === null) {
-      appendLog(getContext(this) as common.Context, '免费列表', 'PC 接口解析失败');
+      appendLog(this.getUIContext().getHostContext() as common.Context, '免费列表', 'PC 接口解析失败');
       this.inflight = false;
       this.refreshing = false;
       this.loading = false;
@@ -384,7 +453,14 @@ struct Index {
     }
     const pcNowArr: GameItem[] = lists.nowArr;
     const soonArr: GameItem[] = lists.soonArr;
-    appendLog(getContext(this) as common.Context, '免费列表', 'PC 现在 ' + pcNowArr.length + ' 款 / 即将 ' + soonArr.length + ' 款 / 手机 ' + mobileArr.length + ' 款');
+    const logCtx = this.getUIContext().getHostContext() as common.Context;
+    appendLog(logCtx, '免费列表', 'PC 现在 ' + pcNowArr.length + ' 款 / 即将 ' + soonArr.length + ' 款 / 手机 ' + mobileArr.length + ' 款');
+    appendLog(logCtx, '免费列表', '解析诊断：' + parseDiagText(lists));
+    if (pcNowArr.length === 0 && soonArr.length === 0 && lists.total > 0) {
+      // 接口有返回但没有任何条目入列：通常是 offerType/categories 等结构变化导致被全部过滤
+      appendLog(logCtx, '免费列表', '警告：接口有 ' + lists.total + ' 条数据但没有可用免费条目，请检查解析规则；' +
+        parseDiagText(lists));
+    }
     // 手机免费游戏并入“现在免费”展示（PC 在前，手机在后；名单无手机限免则仅 PC）
     const nowArr: GameItem[] = pcNowArr.slice(0);
     for (let i = 0; i < mobileArr.length; i++) {
@@ -401,7 +477,7 @@ struct Index {
     this.refreshing = false;
     this.loading = false;
     // 成功即回写“最近一次成功列表”缓存，供以后弱网/离线时兜底秒开（写失败不影响主流程）
-    saveLastLists(getContext(this) as common.Context, nowArr, soonArr);
+    saveLastLists(this.getUIContext().getHostContext() as common.Context, nowArr, soonArr);
     // 历史页数据：只把本批 PC“现在免费”并入本地历史（手机免费不入 PC 历史）
     this.recordFreeHistory(pcNowArr);
     // 自动加入日历开启时：新拉到的“即将免费”顺手按开领时刻写成日程并在开领那一刻提醒
@@ -414,8 +490,8 @@ struct Index {
     if (this.prefReady) {
       const fresh: string[] = freshTitles(nowArr, this.seenFree);
       if (this.notifyOn && fresh.length > 0) {
-        publishFreeNotice(fresh, true).catch(() => {
-          promptAction.showToast({ message: '新免费游戏已发现，但通知发送失败（可能未授权通知）' });
+        publishFreeNotice(fresh, true, this.getUIContext().getHostContext() as common.UIAbilityContext).catch(() => {
+          this.getUIContext().getPromptAction().showToast({ message: '新免费游戏已发现，但通知发送失败（可能未授权通知）' });
         });
       }
     }
@@ -423,7 +499,7 @@ struct Index {
     const changed: boolean = merged.length !== this.seenFree.length;
     this.seenFree = merged;
     if (changed) {
-      saveSeen(getContext(this) as common.Context, merged);
+      saveSeen(this.getUIContext().getHostContext() as common.Context, merged);
     }
   }
 
@@ -462,11 +538,11 @@ struct Index {
   private tapClaim(item: GameItem): void {
     if (this.claimAuto) {
       if (this.isClaimed(item.title)) {
-        promptAction.showToast({ message: '该游戏已在库中' });
+        this.getUIContext().getPromptAction().showToast({ message: '该游戏已在库中' });
         return;
       }
       if (item.claim.length === 0) {
-        promptAction.showToast({ message: '暂无可用的领取地址' });
+        this.getUIContext().getPromptAction().showToast({ message: '暂无可用的领取地址' });
         return;
       }
       const one: ClaimTask = { t: item.title, url: item.claim };
@@ -479,7 +555,7 @@ struct Index {
   // 长按“已领取”卡片：强制重新进入自动领取（用于之前被误标为已领取、想重领的情况）
   private forceClaim(item: GameItem): void {
     if (item.claim.length === 0) {
-      promptAction.showToast({ message: '暂无可用的领取地址' });
+      this.getUIContext().getPromptAction().showToast({ message: '暂无可用的领取地址' });
       return;
     }
     const one: ClaimTask = { t: item.title, url: item.claim };
@@ -487,43 +563,43 @@ struct Index {
   }
   // 跳转领取：调用系统浏览器打开官方领取页
   private openBrowser(url: string): void {
-    const ctx = getContext(this) as common.UIAbilityContext;
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
     ctx.startAbility({
       action: 'ohos.want.action.viewData',
       entities: ['entity.system.browsable'],
       uri: url
     }).catch(() => {
-      promptAction.showToast({ message: '未找到可用浏览器，请手动打开领取页' });
+      this.getUIContext().getPromptAction().showToast({ message: '未找到可用浏览器，请手动打开领取页' });
     });
   }
 
   // 打开设置页里的“EPIC 账户登录”（内置网页登录，登录态保留给自动领取使用）
   private pushClaimLogin(): void {
-    router.pushUrl({
+    this.getUIContext().getRouter().pushUrl({
       url: 'pages/Claim',
       params: { mode: 'login' }
     }).catch(() => {
-      promptAction.showToast({ message: '登录页打开失败，请重试' });
+      this.getUIContext().getPromptAction().showToast({ message: '登录页打开失败，请重试' });
     });
   }
 
   // 打开“同步已拥有”：用已登录的 Web 会话读取账号「交易 → 购买」页，
   // 结果落盘后返回本页，历史里属于该账号的条目会显示“已领取”
   private pushSyncOwned(): void {
-    router.pushUrl({
+    this.getUIContext().getRouter().pushUrl({
       url: 'pages/Claim',
       params: { mode: 'sync' }
     }).catch(() => {
-      promptAction.showToast({ message: '同步页打开失败，请重试' });
+      this.getUIContext().getPromptAction().showToast({ message: '同步页打开失败，请重试' });
     });
   }
 
   // 打开设置页里的“运行日志”查看页
   private pushLogs(): void {
-    router.pushUrl({
+    this.getUIContext().getRouter().pushUrl({
       url: 'pages/Logs'
     }).catch(() => {
-      promptAction.showToast({ message: '日志页打开失败，请重试' });
+      this.getUIContext().getPromptAction().showToast({ message: '日志页打开失败，请重试' });
     });
   }
 
@@ -532,11 +608,11 @@ struct Index {
     if (tasks.length === 0) {
       return;
     }
-    router.pushUrl({
+    this.getUIContext().getRouter().pushUrl({
       url: 'pages/Claim',
       params: { tasks: JSON.stringify(tasks), mode: 'auto' }
     }).catch(() => {
-      promptAction.showToast({ message: '领取页打开失败，请重试' });
+      this.getUIContext().getPromptAction().showToast({ message: '领取页打开失败，请重试' });
     });
   }
 
@@ -544,7 +620,7 @@ struct Index {
   private startAutoClaim(): void {
     const tasks: ClaimTask[] = this.pendingTasks();
     if (tasks.length === 0) {
-      promptAction.showToast({ message: '当前没有待领取的免费游戏' });
+      this.getUIContext().getPromptAction().showToast({ message: '当前没有待领取的免费游戏' });
       return;
     }
     this.pushClaimSession(tasks);
@@ -552,7 +628,7 @@ struct Index {
 
   // 从领取页/系统浏览器/同步页返回时刷新“已领取 + 已拥有”名单，让卡片状态与真实进度同步
   private refreshClaimed(): void {
-    const ctx = getContext(this) as common.Context;
+    const ctx = this.getUIContext().getHostContext() as common.Context;
     readClaimed(ctx).then((list: string[]) => {
       this.claimedTitles = list;
       this.rebuildOwnedSet();
@@ -571,7 +647,7 @@ struct Index {
   // 分两步走——先只用本地 + 已持久化缓存“秒开”（不联网），再按间隔节流地后台联网补全。
   // 这样弱网/断网时历史页不会长时间空窗：有缓存立即有内容，联网慢也不影响已展示的部分。
   private loadHistory(): void {
-    const ctx = getContext(this) as common.Context;
+    const ctx = this.getUIContext().getHostContext() as common.Context;
     readHistoryMergedCached(ctx).then((list: HistItem[]) => {
       this.applyHistList(list);
     }).catch(() => {
@@ -592,7 +668,7 @@ struct Index {
     if (this.histList.length === 0) {
       this.histFetching = true;
     }
-    const ctx = getContext(this) as common.Context;
+    const ctx = this.getUIContext().getHostContext() as common.Context;
     readHistoryMerged(ctx).then((list: HistItem[]) => {
       this.applyHistList(list);
     }).catch(() => {
@@ -610,7 +686,13 @@ struct Index {
     }
     this.histList = list;
     this.histShown = list.slice(0, histAlignMonthEnd(list, Math.min(HIST_PAGE, list.length)));
+    this.syncHistDS();
     this.fillVisibleHistCovers();
+  }
+
+  // 可见窗口变化后同步懒加载行数据（按月分组标题 + 卡片）
+  private syncHistDS(): void {
+    this.histDS.setRows(histRowsOf(this.histShown));
   }
 
   // 两个历史数组内容是否一致（只比较长度与首尾项，避免回前台时把列表重置到顶部造成跳动）
@@ -637,6 +719,7 @@ struct Index {
     }
     const target: number = Math.min(this.histList.length, this.histShown.length + HIST_PAGE);
     this.histShown = this.histList.slice(0, histAlignMonthEnd(this.histList, target));
+    this.syncHistDS();
     // 窗口变大了：顺手给新进入可见范围的缺图条目补封面
     this.fillVisibleHistCovers();
   }
@@ -655,7 +738,7 @@ struct Index {
     const base: HistItem[] = this.histList;
     const limit: number = this.histShown.length;
     this.histFillBusy = true;
-    const ctx = getContext(this) as common.Context;
+    const ctx = this.getUIContext().getHostContext() as common.Context;
     backfillHistCovers(ctx, base, limit).then((list: HistItem[]) => {
       // 等待期间历史被整体重新加载过则放弃本次结果（新列表已自带缓存封面）
       if (this.histList !== base) {
@@ -674,6 +757,7 @@ struct Index {
       if (changed) {
         this.histList = list;
         this.histShown = list.slice(0, limit);
+        this.syncHistDS();
       }
     }).catch(() => {
     }).then(() => {
@@ -691,7 +775,7 @@ struct Index {
     if (mode === this.themeMode) {
       return;
     }
-    applyModeAndRefreshChrome(getContext(this) as common.Context, mode);
+    applyModeAndRefreshChrome(this.getUIContext().getHostContext() as common.Context, mode);
   }
 
   // 设置页当前外观描述
@@ -779,7 +863,7 @@ struct Index {
     }
     this.glowLevel = level;
     try {
-      saveGlowLevel(getContext(this) as common.Context, level).catch(() => {
+      saveGlowLevel(this.getUIContext().getHostContext() as common.Context, level).catch(() => {
       });
     } catch (e) {
     }
@@ -849,31 +933,12 @@ struct Index {
     return this.getUIContext().px2vp(this.bottomInset) + NAV_BOTTOM_GAP;
   }
 
-  // 把 histShown 按“年月”聚合成展示分组（histShown 的终点始终对齐整月，
-  // 因此同一月份的所有条目必然在同一个分组里，不会出现半个月份标题）
-  private histGroups(): HistGroup[] {
-    const groups: HistGroup[] = [];
-    let lastKey: string = '';
-    let cur: HistGroup = { label: '', items: [] };
-    for (let i = 0; i < this.histShown.length; i++) {
-      const it: HistItem = this.histShown[i];
-      const key: string = histMonthKey(it);
-      if (groups.length === 0 || key !== lastKey) {
-        cur = { label: histMonthLabel(it), items: [] };
-        groups.push(cur);
-        lastKey = key;
-      }
-      cur.items.push(it);
-    }
-    return groups;
-  }
-
   // 把本批“现在免费”并入本地历史，随后刷新页面数据（静默，失败不影响主流程）
   private recordFreeHistory(nowArr: GameItem[]): void {
     if (nowArr.length === 0) {
       return;
     }
-    const ctx = getContext(this) as common.Context;
+    const ctx = this.getUIContext().getHostContext() as common.Context;
     recordFreeNow(ctx, nowArr).then((added: number) => {
       if (added > 0) {
         this.loadHistory();
@@ -917,7 +982,7 @@ struct Index {
   // 点击历史卡片：已领取→重新进入官方游戏页浏览；未领取且仍在免费→走领取流程；其余跳官方页面
   private tapHist(h: HistItem): void {
     if (h.url.length === 0) {
-      promptAction.showToast({ message: '暂无可用的游戏页面' });
+      this.getUIContext().getPromptAction().showToast({ message: '暂无可用的游戏页面' });
       return;
     }
     if (this.isClaimed(h.t)) {
@@ -948,7 +1013,7 @@ struct Index {
   }
 
   private makeWork(): workScheduler.WorkInfo {
-    const ctx = getContext(this) as common.UIAbilityContext;
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const info: workScheduler.WorkInfo = {
       workId: WORK_ID,
       bundleName: ctx.abilityInfo.bundleName,
@@ -1008,7 +1073,8 @@ struct Index {
       try {
         enabled = await notificationManager.isNotificationEnabled();
         if (!enabled) {
-          await notificationManager.requestEnableNotification();
+          await notificationManager.requestEnableNotification(
+            this.getUIContext().getHostContext() as common.UIAbilityContext);
           enabled = await notificationManager.isNotificationEnabled();
         }
       } catch (e) {
@@ -1016,13 +1082,13 @@ struct Index {
       }
       if (!enabled) {
         this.notifyOn = false;
-        promptAction.showToast({ message: '需允许通知才能开启后台提醒' });
+        this.getUIContext().getPromptAction().showToast({ message: '需允许通知才能开启后台提醒' });
         return;
       }
       const ok: boolean = await this.ensureBgWork();
       if (!ok) {
         this.notifyOn = false;
-        promptAction.showToast({ message: '后台提醒开启失败，请稍后重试' });
+        this.getUIContext().getPromptAction().showToast({ message: '后台提醒开启失败，请稍后重试' });
         return;
       }
       this.notifyOn = true;
@@ -1030,7 +1096,7 @@ struct Index {
       this.cancelBgWork();
       this.notifyOn = false;
     }
-    saveNotifyEnabled(getContext(this) as common.Context, this.notifyOn);
+    saveNotifyEnabled(this.getUIContext().getHostContext() as common.Context, this.notifyOn);
   }
 
   // 切换领取方式并持久化（只改变交互入口形态，不自动发起领取）
@@ -1039,11 +1105,11 @@ struct Index {
       return;
     }
     this.claimAuto = auto;
-    saveClaimAuto(getContext(this) as common.Context, auto);
+    saveClaimAuto(this.getUIContext().getHostContext() as common.Context, auto);
     if (auto) {
-      promptAction.showToast({ message: '已开启自动领取：回到游戏页点悬浮按钮开始' });
+      this.getUIContext().getPromptAction().showToast({ message: '已开启自动领取：回到游戏页点悬浮按钮开始' });
     } else {
-      promptAction.showToast({ message: '已切换为跳转领取：点击卡片用浏览器打开' });
+      this.getUIContext().getPromptAction().showToast({ message: '已切换为跳转领取：点击卡片用浏览器打开' });
     }
   }
 
@@ -1053,17 +1119,17 @@ struct Index {
       return;
     }
     this.gripOn = on;
-    saveGripAdapt(getContext(this) as common.Context, on);
+    saveGripAdapt(this.getUIContext().getHostContext() as common.Context, on);
     if (on) {
       this.startHoldListen();
-      promptAction.showToast({ message: '已开启智感握持：按钮自动跟随握持手换角' });
+      this.getUIContext().getPromptAction().showToast({ message: '已开启智感握持：按钮自动跟随握持手换角' });
     } else {
       this.stopHoldListen();
       const target: Alignment = this.manualRight ? Alignment.BottomEnd : Alignment.BottomStart;
       if (this.fabAlign !== target) {
         this.fabAlign = target;
       }
-      promptAction.showToast({ message: '已关闭智感握持：按钮位置可手动选择' });
+      this.getUIContext().getPromptAction().showToast({ message: '已关闭智感握持：按钮位置可手动选择' });
     }
   }
 
@@ -1073,7 +1139,7 @@ struct Index {
       return;
     }
     this.manualRight = right;
-    saveFabRight(getContext(this) as common.Context, right);
+    saveFabRight(this.getUIContext().getHostContext() as common.Context, right);
     if (!this.gripOn) {
       const target: Alignment = right ? Alignment.BottomEnd : Alignment.BottomStart;
       if (this.fabAlign !== target) {
@@ -1087,7 +1153,7 @@ struct Index {
   // 请求日历读写权限；全部授权才算成功（用户拒绝则保持开关关闭）
   private async requestCalPerms(): Promise<boolean> {
     try {
-      const ctx = getContext(this) as common.UIAbilityContext;
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const need: Permissions[] = [
         'ohos.permission.WRITE_CALENDAR',
         'ohos.permission.READ_CALENDAR'
@@ -1112,18 +1178,18 @@ struct Index {
       const granted: boolean = await this.requestCalPerms();
       if (!granted) {
         this.calOn = false;
-        promptAction.showToast({ message: '需允许读写日历才能自动加入日程' });
+        this.getUIContext().getPromptAction().showToast({ message: '需允许读写日历才能自动加入日程' });
         return;
       }
       this.calOn = true;
-      saveCalOn(getContext(this) as common.Context, true);
-      promptAction.showToast({ message: '已开启：按开领时刻写入日历，到点提醒' });
+      saveCalOn(this.getUIContext().getHostContext() as common.Context, true);
+      this.getUIContext().getPromptAction().showToast({ message: '已开启：按开领时刻写入日历，到点提醒' });
       // 若已拉到过“即将免费”，立刻补写一次并提示数量
       this.syncCalToCalendar(true);
     } else {
       this.calOn = false;
-      saveCalOn(getContext(this) as common.Context, false);
-      promptAction.showToast({ message: '已关闭：不再自动把免费游戏加入日历' });
+      saveCalOn(this.getUIContext().getHostContext() as common.Context, false);
+      this.getUIContext().getPromptAction().showToast({ message: '已关闭：不再自动把免费游戏加入日历' });
     }
   }
 
@@ -1135,14 +1201,14 @@ struct Index {
     }
     this.calSyncing = true;
     try {
-      const ctx = getContext(this) as common.Context;
+      const ctx = this.getUIContext().getHostContext() as common.Context;
       const copy: GameItem[] = [];
       for (let i = 0; i < this.soonList.length; i++) {
         copy.push(this.soonList[i]);
       }
       const added: number = await addFreeToCalendar(ctx, copy);
       if (tip && added > 0) {
-        promptAction.showToast({ message: '已将 ' + added + ' 个即将免费的游戏加入日历' });
+        this.getUIContext().getPromptAction().showToast({ message: '已将 ' + added + ' 个即将免费的游戏加入日历' });
       }
     } catch (e) {
       // 权限被收回/系统日历异常：静默跳过，等下次刷新再试
@@ -1584,27 +1650,28 @@ struct Index {
         .animation(this.entAnim(1, 1))
       }
     } else {
-      Scroll() {
-        Column({ space: 12 }) {
-          // 按月分组：每组 = 月份小标题 + 该月全部卡片（分组整体原子追加）
-          ForEach(this.histGroups(), (g: HistGroup, gi: number) => {
-            Column({ space: 10 }) {
-              Text(g.label)
+      // List + LazyForEach：只构建可见区域内的行（月份标题行 + 卡片行），
+      // 千条历史也不会一次性创建全部卡片；滑到底部由 onReachEnd 追加下一窗口。
+      List({ space: 10 }) {
+        LazyForEach(this.histDS, (row: HistRow) => {
+          ListItem() {
+            if (row.header) {
+              Text(row.label)
                 .fontSize(13)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(this.pal().COLOR_SUB)
                 .width('100%')
                 .opacity(this.entOpacity(1))
                 .translate({ y: this.entRise(1) })
-                .animation(this.entAnim(1, gi * 2 + 1))
-              ForEach(g.items, (h: HistItem, ci: number) => {
-                this.HistoryCard(h, gi * 2 + 2 + ci)
-              }, (h: HistItem) => h.t + h.seenMs)
+                .animation(this.entAnim(1, row.rank))
+            } else {
+              this.HistoryCard(row.item as HistItem, row.rank)
             }
-            .width('100%')
-          }, (g: HistGroup) => g.label)
-          // 还有更多未展示时给出提示；滑到此处触发 onReachEnd 追加下一页
-          if (this.histShown.length < this.histList.length) {
+          }
+        }, (row: HistRow) => row.key)
+        // 还有更多未展示时给出提示；滑到此处触发 onReachEnd 追加下一页
+        if (this.histShown.length < this.histList.length) {
+          ListItem() {
             Text('上滑加载更多 · 已显示 ' + this.histShown.length + ' / ' + this.histList.length)
               .fontSize(12)
               .fontColor(this.pal().COLOR_SUB)
@@ -1613,13 +1680,11 @@ struct Index {
               .padding({ top: 8, bottom: 10 })
           }
         }
-        .width('100%')
-        .padding({ left: 16, right: 16, top: 2, bottom: this.overlayReserve() })
       }
       .scrollBar(BarState.Off)
-      .align(Alignment.Top)
       .width('100%')
       .layoutWeight(1)
+      .padding({ left: 16, right: 16, top: 2, bottom: this.overlayReserve() })
       .onReachEnd(() => {
         this.loadMoreHistory();
       })

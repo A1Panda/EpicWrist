@@ -4,11 +4,10 @@
 // 因此历年全量记录来自第三方源 josephmate/EpicFreeGamesList（GitHub Action 每周四自动更新）。
 // 页面展示 = 本地记录优先 + 第三方补全历史，按开领时刻倒序合并（同周次去重，本地保留）。
 
-import { preferences } from '@kit.ArkData';
-import { BusinessError } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
-import { http } from '@kit.NetworkKit';
-import { FREE_STORE, GameItem, MOBILE_STORE_URL, PLATFORM_MOBILE } from './EpicFree';
+import { GameItem, MOBILE_STORE_URL, PLATFORM_MOBILE } from './EpicFree';
+import { getStore } from './Store';
+import { httpGetText } from './Http';
 
 // preferences 里的历史存档键
 const HIST_KEY: string = 'freeHistory';
@@ -148,32 +147,6 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
-// 请求一次返回文本；网络错误/非 200 一律 reject（与 EpicFree 抓取接口同风格）
-function httpGetText(url: string, timeoutMs: number): Promise<string> {
-  return new Promise<string>((resolve, reject) => {
-    const req = http.createHttp();
-    req.request(
-      url,
-      {
-        method: http.RequestMethod.GET,
-        // 连接阶段单独压到 5s 上限：弱网下“连不上/连不上服务器”能尽快失败，
-        // 不会整段卡在读超时上（连接建立后的正常下载仍按 timeoutMs 放宽）。
-        connectTimeout: Math.min(timeoutMs, 5000),
-        readTimeout: timeoutMs,
-        expectDataType: http.HttpDataType.STRING
-      },
-      (err: BusinessError, data: http.HttpResponse) => {
-        req.destroy();
-        if (!err && data.responseCode === 200) {
-          resolve(String(data.result));
-        } else {
-          reject(err);
-        }
-      }
-    );
-  });
-}
-
 // Steam 商店搜索接口的最小响应结构（其余字段用不到）
 interface SteamItem {
   id: number;
@@ -205,7 +178,7 @@ async function ensureCoversLoaded(context: common.Context): Promise<void> {
   }
   coverState.loaded = true;
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     const raw: string = p.getSync(COVER_KEY, '[]') as string;
     const arr = JSON.parse(raw) as CoverEnt[];
     if (arr instanceof Array) {
@@ -218,7 +191,7 @@ async function ensureCoversLoaded(context: common.Context): Promise<void> {
 // 写回封面缓存（由补图批量结束处统一调用，避免逐条 IO）
 async function saveCovers(context: common.Context): Promise<void> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     p.putSync(COVER_KEY, JSON.stringify(coverState.rows));
     await p.flush();
   } catch (e) {
@@ -350,7 +323,12 @@ async function steamSearchAppId(term: string): Promise<number> {
   await sleep(SEARCH_GAP_MS); // 串行节流，避免批量查询被限流
   const url: string = 'https://store.steampowered.com/api/storesearch/?term=' +
     encodeURIComponent(term) + '&l=en&cc=US';
-  const text: string = await httpGetText(url, 6000);
+  const text: string = await httpGetText(url, {
+    connectTimeout: 5000,
+    readTimeout: 6000,
+    guardMs: 12000,
+    label: 'Steam 商店搜索请求'
+  });
   const resp: SteamSearchResp = JSON.parse(text) as SteamSearchResp;
   const items = resp.items;
   if (!(items instanceof Array)) {
@@ -396,7 +374,12 @@ async function resolveEpicCover(slug: string): Promise<string> {
   const url: string = 'https://store-content.ak.epicgames.com/api/en-US/content/products/' + slug;
   let text: string = '';
   try {
-    text = await httpGetText(url, 6000);
+    text = await httpGetText(url, {
+      connectTimeout: 5000,
+      readTimeout: 6000,
+      guardMs: 12000,
+      label: 'EPIC 封面接口请求'
+    });
   } catch (e) {
     return '';
   }
@@ -591,7 +574,7 @@ function compactLocal(list: HistItem[]): HistItem[] {
 // 旧版本留下的跨天重复会在读取时折叠回单条并回写，不会一直留在存档里。
 export async function readHistory(context: common.Context): Promise<HistItem[]> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     const raw = p.getSync(HIST_KEY, '[]') as string;
     const arr = JSON.parse(raw) as HistItem[];
     let list: HistItem[] = arr instanceof Array ? arr : [];
@@ -616,7 +599,7 @@ export async function recordFreeNow(context: common.Context, nowArr: GameItem[])
   }
   let added: number = 0;
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     const raw = p.getSync(HIST_KEY, '[]') as string;
     const list: HistItem[] = JSON.parse(raw) as HistItem[];
     const pool: HistItem[] = list instanceof Array ? list : [];
@@ -668,7 +651,7 @@ export async function recordFreeNow(context: common.Context, nowArr: GameItem[])
 // 读第三方全量历史的持久化缓存（杀后台不丢）；无缓存/损坏返回 null
 async function readExtCache(context: common.Context): Promise<ExtState | null> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     const raw = p.getSync(EXT_CACHE_KEY, '') as string;
     if (raw.length === 0) {
       return null;
@@ -686,7 +669,7 @@ async function readExtCache(context: common.Context): Promise<ExtState | null> {
 // 写第三方全量历史的持久化缓存（联网成功后更新，供下次冷启动秒开）
 async function saveExtCache(context: common.Context, list: HistItem[], at: number): Promise<void> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     p.putSync(EXT_CACHE_KEY, JSON.stringify({ list: list, at: at }));
     await p.flush();
   } catch (e) {
@@ -696,7 +679,7 @@ async function saveExtCache(context: common.Context, list: HistItem[], at: numbe
 // 读“上次联网失败时刻”（磁盘）；无记录或读取失败返回 0
 async function readExtFailAt(context: common.Context): Promise<number> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     const v = p.getSync(EXT_FAIL_KEY, 0) as number;
     return typeof v === 'number' && v > 0 ? v : 0;
   } catch (e) {
@@ -707,7 +690,7 @@ async function readExtFailAt(context: common.Context): Promise<number> {
 // 记“本次联网失败时刻”到磁盘：让冷却跨进程生效（杀后台重开也不会立刻再等一次超时）
 async function saveExtFailAt(context: common.Context, at: number): Promise<void> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     p.putSync(EXT_FAIL_KEY, at);
     await p.flush();
   } catch (e) {
@@ -741,25 +724,12 @@ export async function fetchExternalHistory(context: common.Context): Promise<His
     return extState.list;
   }
   try {
-    const text: string = await new Promise<string>((resolve, reject) => {
-      const req = http.createHttp();
-      req.request(
-        EXT_URL,
-        {
-          method: http.RequestMethod.GET,
-          connectTimeout: EXT_CONNECT_TIMEOUT_MS,
-          readTimeout: EXT_READ_TIMEOUT_MS,
-          expectDataType: http.HttpDataType.STRING
-        },
-        (err: BusinessError, data: http.HttpResponse) => {
-          req.destroy();
-          if (!err && data.responseCode === 200) {
-            resolve(String(data.result));
-          } else {
-            reject(err);
-          }
-        }
-      );
+    // 统一走 Http.ets（连接 5s / 读取 10s / 整体 12s 看门狗）；非 200 也会带回明确错误，不再是 undefined
+    const text: string = await httpGetText(EXT_URL, {
+      connectTimeout: EXT_CONNECT_TIMEOUT_MS,
+      readTimeout: EXT_READ_TIMEOUT_MS,
+      guardMs: 12000,
+      label: '历史名单请求'
     });
     const rows: ExtRow[] = JSON.parse(text) as ExtRow[];
     if (!(rows instanceof Array)) {
@@ -832,7 +802,7 @@ export async function fetchExternalHistory(context: common.Context): Promise<His
 
 async function readRawRowsCache(context: common.Context): Promise<RawRows | null> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     const raw: string = p.getSync(EXT_RAW_KEY, '') as string;
     if (raw.length === 0) {
       return null;
@@ -849,7 +819,7 @@ async function readRawRowsCache(context: common.Context): Promise<RawRows | null
 
 async function saveRawRowsCache(context: common.Context, rows: ExtRow[]): Promise<void> {
   try {
-    const p = await preferences.getPreferences(context, { name: FREE_STORE });
+    const p = await getStore(context);
     const save: RawRows = { rows: rows, at: Date.now() };
     p.putSync(EXT_RAW_KEY, JSON.stringify(save));
     await p.flush();
@@ -882,7 +852,12 @@ async function fetchExtRows(context: common.Context): Promise<ExtRow[]> {
     return extRaw.rows;
   }
   try {
-    const text: string = await httpGetText(EXT_URL, EXT_READ_TIMEOUT_MS);
+    const text: string = await httpGetText(EXT_URL, {
+      connectTimeout: EXT_CONNECT_TIMEOUT_MS,
+      readTimeout: EXT_READ_TIMEOUT_MS,
+      guardMs: 12000,
+      label: '历史名单请求'
+    });
     const rows = JSON.parse(text) as ExtRow[];
     if (rows instanceof Array && rows.length > 0) {
       rememberRows(rows);
